@@ -1,0 +1,27 @@
+[package]
+name = "tender-board"
+description = "Optional GTK4 layer-shell drawer anchored under the Tender Waybar lamp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "tender-board"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-channel.workspace = true
+bar-anchor.workspace = true
+chrono.workspace = true
+gtk.workspace = true
+gtk4-layer-shell.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tender-core = { path = "../tender-core" }
+
+[lints]
+workspace = true

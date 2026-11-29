@@ -1,0 +1,19 @@
+name = "Tender"
+repo = "https://github.com/NathanielInman/tender"
+language = "Rust"
+module = "custom/tender"
+purpose = "Nano Banana image quota and Gemini API Prepay saturation"
+lamp = "The spark: dim when idle, frost while using included quota, yellow on low or reset wait, orange while spending paid API, red at cap"
+retired = []
+platforms = ["linux"]
+planned = ["windows", "macos"]
+stow = ""
+install = [
+  "sudo pacman -S --needed gtk4 gtk4-layer-shell",
+  "git clone https://github.com/NathanielInman/tender.git ~/Sites/tender",
+  "cd ~/Sites/tender && cargo build --release --locked",
+  "install -Dm755 target/release/tender target/release/tender-board -t ~/.local/bin/",
+]
+check = [
+  "tender doctor",
+]
