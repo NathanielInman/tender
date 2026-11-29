@@ -1,6 +1,6 @@
 """Build `docs/assets/hero.svg` and expose `draw_drawer(state)` for `dot-files/docs/bar/apps.py`.
 
-Everything above `# ---- end of the panel ----` uses pure Python stdlib so
+Everything above the panel marker uses pure Python stdlib so
 `apps.py` can load and render Tender's drawer inside the bar tour.
 """
 
