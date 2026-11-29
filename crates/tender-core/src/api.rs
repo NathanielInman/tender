@@ -11,6 +11,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::antigravity::{AntigravityStatus, TranscriptScanner};
+use crate::batch::count_pending_batches;
 use crate::config::Config;
 use crate::ledger::{
     ActiveGuard, LedgerEntry, State, append_ledger_entry, count_active_markers, load_ledger,
@@ -33,6 +35,7 @@ pub struct GenRequest {
     pub aspect_ratio: String,
     pub image_size: String,
     pub tag: Option<String>,
+    pub allow_paid: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,10 +64,29 @@ pub fn notify_board_refresh() {
 #[cfg(not(unix))]
 pub fn notify_board_refresh() {}
 
-pub fn preflight_check(req: &GenRequest, cfg: &Config) -> Result<(&'static ImageModelSpec, State)> {
-    let spec = resolve_model(&req.model)?;
-    validate_image_size(spec, &req.image_size)?;
+pub fn scan_antigravity_now(cfg: &Config) -> AntigravityStatus {
+    let brains = paths::discover_antigravity_brain_dirs(&cfg.antigravity_brain_dirs);
+    let mut scanner = TranscriptScanner::default();
+    scanner.scan(
+        &brains,
+        Utc::now(),
+        cfg.antigravity_window_hours,
+        cfg.antigravity_estimated_cap,
+    )
+}
 
+pub fn check_ultra_guard(agy: &AntigravityStatus, allow_paid: bool) -> Result<()> {
+    if !allow_paid && !agy.on_cooldown && agy.remaining > 0 {
+        bail!(
+            "Antigravity Ultra 5h quota still has ~{} / ~{} included generations available (not on cooldown). Use Antigravity's built-in image-generator subagent first until 429 reset, or pass --allow-paid to spend Gemini API Prepay intentionally (for example, from Claude Code).",
+            agy.remaining,
+            agy.estimated_cap
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_wallet_and_ultra(cfg: &Config, allow_paid: bool) -> Result<State> {
     let state = State::load(&paths::state_file(), cfg)?;
     if state.api_locked {
         bail!("API is locked by tender (run `tender unlock` or middle-click the Waybar lamp)");
@@ -75,8 +97,12 @@ pub fn preflight_check(req: &GenRequest, cfg: &Config) -> Result<(&'static Image
         );
     }
 
+    let agy = scan_antigravity_now(cfg);
+    check_ultra_guard(&agy, allow_paid)?;
+
     let entries = load_ledger(&paths::ledger_file())?;
-    let active = count_active_markers(&paths::active_dir());
+    let active =
+        count_active_markers(&paths::active_dir()) + count_pending_batches(&paths::batches_dir());
     let wallet = summarize_wallet(&state, &entries, cfg, Utc::now(), active);
     if wallet.spent_usd >= state.deposit_usd {
         bail!(
@@ -86,10 +112,17 @@ pub fn preflight_check(req: &GenRequest, cfg: &Config) -> Result<(&'static Image
         );
     }
 
+    Ok(state)
+}
+
+pub fn preflight_check(req: &GenRequest, cfg: &Config) -> Result<(&'static ImageModelSpec, State)> {
+    let spec = resolve_model(&req.model)?;
+    validate_image_size(spec, &req.image_size)?;
+    let state = preflight_wallet_and_ultra(cfg, req.allow_paid)?;
     Ok((spec, state))
 }
 
-fn detect_mime(path: &Path, raw: &[u8]) -> Result<&'static str> {
+pub(crate) fn detect_mime(path: &Path, raw: &[u8]) -> Result<&'static str> {
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok("image/png");
     }
@@ -136,15 +169,69 @@ fn extract_last_image_b64(body: &serde_json::Value) -> Result<&str> {
     last_data.ok_or_else(|| anyhow!("Gemini response contained no image output blocks"))
 }
 
-pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
-    let (spec, mut state) = preflight_check(req, cfg)?;
-
+pub(crate) fn require_api_key() -> Result<String> {
     let api_key = std::env::var("NANO_BANANA_API_KEY").map_err(|_| {
-        anyhow!("NANO_BANANA_API_KEY is not set; run via `tender gen` (auto-wraps with `broker`)")
+        anyhow!("NANO_BANANA_API_KEY is not set; run via `tender` (auto-wraps with `broker`)")
     })?;
-    if api_key.trim().is_empty() {
+    let trimmed = api_key.trim().to_string();
+    if trimmed.is_empty() {
         bail!("NANO_BANANA_API_KEY is empty");
     }
+    Ok(trimmed)
+}
+
+pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    let agent_cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .http_status_as_error(false)
+        .build();
+    agent_cfg.into()
+}
+
+pub(crate) fn write_decoded_image(
+    img_bytes: &[u8],
+    out_path: &Path,
+) -> Result<((u32, u32), usize)> {
+    let decoded = image::load_from_memory(img_bytes).context("decoding returned image bytes")?;
+    let dims = decoded.dimensions();
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let final_bytes = if ext == "png" {
+        decoded
+            .save_with_format(out_path, image::ImageFormat::Png)
+            .with_context(|| format!("writing PNG {}", out_path.display()))?;
+        std::fs::metadata(out_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(img_bytes.len())
+    } else if ext == "webp" {
+        decoded
+            .save_with_format(out_path, image::ImageFormat::WebP)
+            .with_context(|| format!("writing WebP {}", out_path.display()))?;
+        std::fs::metadata(out_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(img_bytes.len())
+    } else {
+        std::fs::write(out_path, img_bytes)
+            .with_context(|| format!("writing {}", out_path.display()))?;
+        img_bytes.len()
+    };
+
+    Ok((dims, final_bytes))
+}
+
+pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
+    let (spec, mut state) = preflight_check(req, cfg)?;
+    let api_key = require_api_key()?;
 
     let mut inputs = vec![json!({
         "type": "text",
@@ -176,16 +263,12 @@ pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
     let _guard = ActiveGuard::acquire(&paths::active_dir())?;
     notify_board_refresh();
 
-    let agent_cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = agent_cfg.into();
+    let agent = http_agent(180);
 
     let body_json = serde_json::to_string(&payload).context("serializing request JSON")?;
     let mut resp = agent
         .post(INTERACTIONS_URL)
-        .header("x-goog-api-key", api_key.trim())
+        .header("x-goog-api-key", &api_key)
         .header("Content-Type", "application/json")
         .header("Api-Revision", API_REVISION)
         .send(body_json)
@@ -232,40 +315,7 @@ pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
         .decode(b64)
         .context("decoding base64 image")?;
 
-    let decoded = image::load_from_memory(&img_bytes).context("decoding returned JPEG bytes")?;
-    let dims = decoded.dimensions();
-
-    if let Some(parent) = req.out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let ext = req
-        .out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let final_bytes = if ext == "png" {
-        decoded
-            .save_with_format(&req.out_path, image::ImageFormat::Png)
-            .with_context(|| format!("writing PNG {}", req.out_path.display()))?;
-        std::fs::metadata(&req.out_path)
-            .map(|m| m.len() as usize)
-            .unwrap_or(img_bytes.len())
-    } else if ext == "webp" {
-        decoded
-            .save_with_format(&req.out_path, image::ImageFormat::WebP)
-            .with_context(|| format!("writing WebP {}", req.out_path.display()))?;
-        std::fs::metadata(&req.out_path)
-            .map(|m| m.len() as usize)
-            .unwrap_or(img_bytes.len())
-    } else {
-        std::fs::write(&req.out_path, &img_bytes)
-            .with_context(|| format!("writing {}", req.out_path.display()))?;
-        img_bytes.len()
-    };
+    let (dims, final_bytes) = write_decoded_image(&img_bytes, &req.out_path)?;
 
     let service_tier = parsed
         .get("service_tier")
@@ -324,4 +374,34 @@ pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
         wallet_spent_usd: wallet.spent_usd,
         wallet_remaining_usd: wallet.remaining_usd,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agy_with(remaining: u32, on_cooldown: bool) -> AntigravityStatus {
+        AntigravityStatus {
+            used: 107u32.saturating_sub(remaining),
+            estimated_cap: 107,
+            remaining,
+            window_start: None,
+            reset_at: None,
+            on_cooldown,
+            cooldown_model: None,
+            last_429_at: None,
+            scanned_files: 1,
+        }
+    }
+
+    #[test]
+    fn ultra_guard_enforces_cooldown_unless_allow_paid() {
+        let has_ultra = agy_with(80, false);
+        assert!(check_ultra_guard(&has_ultra, false).is_err());
+        assert!(check_ultra_guard(&has_ultra, true).is_ok());
+
+        let on_cd = agy_with(0, true);
+        assert!(check_ultra_guard(&on_cd, false).is_ok());
+        assert!(check_ultra_guard(&on_cd, true).is_ok());
+    }
 }

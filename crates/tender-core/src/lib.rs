@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod api;
+pub mod batch;
 pub mod config;
 pub mod lamp;
 pub mod ledger;

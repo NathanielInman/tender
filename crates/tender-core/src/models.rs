@@ -149,6 +149,49 @@ impl UsageBreakdown {
             text_thought_tokens: non_image_output.saturating_add(thought_tokens),
         }
     }
+
+    /// Extract token counts from a Gemini Batch / GenerateContent `usageMetadata` JSON object.
+    pub fn from_generate_content_usage(usage: &serde_json::Value) -> Self {
+        let input_tokens = usage
+            .get("promptTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let candidates_tokens = usage
+            .get("candidatesTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let thought_tokens = usage
+            .get("thoughtsTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let details = usage
+            .get("candidatesTokensDetails")
+            .and_then(|v| v.as_array())
+            .filter(|arr| !arr.is_empty());
+
+        let (image_output_tokens, text_output_tokens) = if let Some(arr) = details {
+            let mut img = 0u64;
+            for item in arr {
+                if item
+                    .get("modality")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.eq_ignore_ascii_case("image"))
+                {
+                    img += item.get("tokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                }
+            }
+            (img, candidates_tokens.saturating_sub(img))
+        } else {
+            (candidates_tokens, 0)
+        };
+
+        Self {
+            input_tokens,
+            image_output_tokens,
+            text_thought_tokens: text_output_tokens.saturating_add(thought_tokens),
+        }
+    }
 }
 
 pub fn compute_cost_usd(spec: &ImageModelSpec, service_tier: &str, usage: &UsageBreakdown) -> f64 {
@@ -205,5 +248,35 @@ mod tests {
         let lite = resolve_model("gemini-3.1-flash-lite-image").unwrap();
         assert!(validate_image_size(lite, "1K").is_ok());
         assert!(validate_image_size(lite, "2K").is_err());
+    }
+
+    #[test]
+    fn generate_content_usage_and_batch_discount() {
+        let spec = resolve_model("gemini-nano-banana-2.1").unwrap();
+        let detailed = serde_json::json!({
+            "promptTokenCount": 17,
+            "candidatesTokenCount": 1317,
+            "thoughtsTokenCount": 760,
+            "candidatesTokensDetails": [
+                { "modality": "IMAGE", "tokenCount": 1120 },
+                { "modality": "TEXT", "tokenCount": 197 }
+            ]
+        });
+        let u1 = UsageBreakdown::from_generate_content_usage(&detailed);
+        assert_eq!(u1.input_tokens, 17);
+        assert_eq!(u1.image_output_tokens, 1120);
+        assert_eq!(u1.text_thought_tokens, 957);
+        let batch_cost = compute_cost_usd(spec, "batch", &u1);
+        assert!((batch_cost - 0.0204015).abs() < 1e-9, "got {batch_cost}");
+
+        let fallback = serde_json::json!({
+            "promptTokenCount": 20,
+            "candidatesTokenCount": 1120,
+            "thoughtsTokenCount": 500
+        });
+        let u2 = UsageBreakdown::from_generate_content_usage(&fallback);
+        assert_eq!(u2.input_tokens, 20);
+        assert_eq!(u2.image_output_tokens, 1120);
+        assert_eq!(u2.text_thought_tokens, 500);
     }
 }

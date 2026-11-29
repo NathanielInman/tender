@@ -8,7 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use tender_core::antigravity::{AntigravityStatus, TranscriptScanner};
-use tender_core::api::{GenRequest, generate, notify_board_refresh, preflight_check};
+use tender_core::api::{
+    GenRequest, generate, notify_board_refresh, preflight_check, scan_antigravity_now,
+};
+use tender_core::batch::{
+    batch_preflight, cancel_batch, collect_batch, count_pending_batches, is_failed_like_state,
+    is_succeeded_state, is_terminal_state, load_all_jobs, load_job, parse_manifest, poll_batch,
+    submit_batch,
+};
 use tender_core::config::Config;
 use tender_core::lamp::{Lamp, format_duration_hm, format_local_hhmm};
 use tender_core::ledger::{
@@ -25,9 +32,18 @@ Usage:
   tender bar                      Waybar custom module (prints JSON lines on changes)
   tender toggle [--center]        Open or close the tender-board drawer
   tender show [--center]          Open the tender-board drawer
-  tender gen --prompt <text> --out <path> [--model <id>] [--ref <img_path>]...
-             [--aspect 1:1] [--size 1K] [--tag <label>] [--json]
+  tender gen [-p|--prompt] <text> -o|--out <path> [--model <id>] [--ref <img_path>]...
+             [--aspect 1:1] [--size 1K] [--tag <label>] [--allow-paid] [--dry-run] [--json]
                                   Generate one image via paid Gemini Prepay API (`broker`)
+  tender batch submit <manifest.jsonl|-> [--model <id>] [--size 1K] [--aspect 1:1]
+                      [--tag <label>] [--name <display>] [--file-mode] [--wait]
+                      [--poll-secs 15] [--allow-paid] [--dry-run] [--json]
+                                  Submit async batch image generation (50% off NB 2.1 / Lite)
+  tender batch status [<id>] [--local] [--json]
+                                  Check batch job status remotely (or locally with --local)
+  tender batch collect [<id>|--all] [--json]
+                                  Download finished batch images and log discounted costs
+  tender batch cancel <id>        Cancel a running batch job
   tender status [--json]          Print Antigravity 5h bucket and Prepay wallet status
   tender lock                     Lock paid API calls (kill-switch)
   tender unlock                   Unlock paid API calls
@@ -67,6 +83,7 @@ fn run(args: &[String]) -> Result<i32> {
         "bar" => cmd_bar(),
         cmd @ ("toggle" | "show") => cmd_toggle(cmd == "toggle", rest),
         "gen" => cmd_gen(rest),
+        "batch" => cmd_batch(rest),
         "status" => cmd_status(rest),
         "lock" => cmd_set_lock(Some(true)),
         "unlock" => cmd_set_lock(Some(false)),
@@ -97,7 +114,7 @@ fn snapshot_all(
     scanner: &mut TranscriptScanner,
     cfg: &Config,
     now: DateTime<Utc>,
-) -> Result<(AntigravityStatus, State, WalletSummary)> {
+) -> Result<(AntigravityStatus, State, WalletSummary, usize)> {
     let brains = paths::discover_antigravity_brain_dirs(&cfg.antigravity_brain_dirs);
     let agy = scanner.scan(
         &brains,
@@ -107,9 +124,10 @@ fn snapshot_all(
     );
     let state = State::load(&paths::state_file(), cfg)?;
     let entries = load_ledger(&paths::ledger_file())?;
-    let active = count_active_markers(&paths::active_dir());
+    let pending_batches = count_pending_batches(&paths::batches_dir());
+    let active = count_active_markers(&paths::active_dir()) + pending_batches;
     let wallet = summarize_wallet(&state, &entries, cfg, now, active);
-    Ok((agy, state, wallet))
+    Ok((agy, state, wallet, pending_batches))
 }
 
 fn cmd_bar() -> Result<i32> {
@@ -122,6 +140,7 @@ fn cmd_bar() -> Result<i32> {
     let mut last_ledger_mt: Option<SystemTime> = None;
     let mut last_cfg_mt: Option<SystemTime> = None;
     let mut last_active_mt: Option<SystemTime> = None;
+    let mut last_batches_mt: Option<SystemTime> = None;
     let mut cached_agy: Option<AntigravityStatus> = None;
 
     loop {
@@ -129,16 +148,19 @@ fn cmd_bar() -> Result<i32> {
         let ledger_p = paths::ledger_file();
         let cfg_p = paths::config_file();
         let active_p = paths::active_dir();
+        let batches_p = paths::batches_dir();
 
         let st_mt = file_mtime(&state_p);
         let ld_mt = file_mtime(&ledger_p);
         let cf_mt = file_mtime(&cfg_p);
         let ac_mt = file_mtime(&active_p);
+        let bt_mt = file_mtime(&batches_p);
 
         let files_changed = st_mt != last_state_mt
             || ld_mt != last_ledger_mt
             || cf_mt != last_cfg_mt
             || ac_mt != last_active_mt
+            || bt_mt != last_batches_mt
             || last_line.is_empty();
         let scan_due = last_scan.elapsed() >= Duration::from_secs(2) || cached_agy.is_none();
         let eval_due = last_eval.elapsed() >= Duration::from_secs(5);
@@ -148,6 +170,7 @@ fn cmd_bar() -> Result<i32> {
             last_ledger_mt = ld_mt;
             last_cfg_mt = cf_mt;
             last_active_mt = ac_mt;
+            last_batches_mt = bt_mt;
             last_eval = Instant::now();
 
             let cfg = Config::load(&cfg_p).unwrap_or_default();
@@ -167,7 +190,7 @@ fn cmd_bar() -> Result<i32> {
             if let Some(agy) = &cached_agy {
                 let state = State::load(&state_p, &cfg).unwrap_or_default();
                 let entries = load_ledger(&ledger_p).unwrap_or_default();
-                let active = count_active_markers(&active_p);
+                let active = count_active_markers(&active_p) + count_pending_batches(&batches_p);
                 let wallet = summarize_wallet(&state, &entries, &cfg, now, active);
                 let line = Lamp::build(agy, &wallet, &cfg, now)
                     .with_pango_tooltip()
@@ -226,6 +249,32 @@ fn cmd_toggle(_is_toggle: bool, _rest: &[String]) -> Result<i32> {
     bail!("tender-board is only supported on Linux Wayland");
 }
 
+fn run_with_broker(args: &[String], reason: &str) -> Result<Option<i32>> {
+    let has_key = std::env::var("NANO_BANANA_API_KEY").is_ok_and(|k| !k.trim().is_empty());
+    if has_key {
+        return Ok(None);
+    }
+    if std::env::var_os("TENDER_BROKER_WRAPPED").is_some() {
+        bail!("NANO_BANANA_API_KEY is missing even inside broker exec");
+    }
+    let exe = std::env::current_exe().context("locating tender executable")?;
+    let status = Command::new("broker")
+        .args([
+            "exec",
+            "--request",
+            "--reason",
+            reason,
+            "NANO_BANANA_API_KEY",
+            "--",
+        ])
+        .arg(exe)
+        .args(args)
+        .env("TENDER_BROKER_WRAPPED", "1")
+        .status()
+        .context("running `broker exec` for NANO_BANANA_API_KEY")?;
+    Ok(Some(status.code().unwrap_or(1)))
+}
+
 fn cmd_gen(rest: &[String]) -> Result<i32> {
     let cfg = Config::load(&paths::config_file())?;
     let mut prompt: Option<String> = None;
@@ -235,12 +284,14 @@ fn cmd_gen(rest: &[String]) -> Result<i32> {
     let mut aspect_ratio = "1:1".to_string();
     let mut image_size = "1K".to_string();
     let mut tag: Option<String> = None;
+    let mut allow_paid = false;
+    let mut dry_run = false;
     let mut as_json = false;
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
-            "--prompt" => {
+            "-p" | "--prompt" => {
                 i += 1;
                 prompt = Some(
                     rest.get(i)
@@ -248,7 +299,7 @@ fn cmd_gen(rest: &[String]) -> Result<i32> {
                         .clone(),
                 );
             }
-            "--out" => {
+            "-o" | "--out" => {
                 i += 1;
                 out_path = Some(PathBuf::from(
                     rest.get(i).ok_or_else(|| anyhow!("missing --out path"))?,
@@ -289,7 +340,12 @@ fn cmd_gen(rest: &[String]) -> Result<i32> {
                         .clone(),
                 );
             }
+            "--allow-paid" => allow_paid = true,
+            "--dry-run" => dry_run = true,
             "--json" => as_json = true,
+            arg if !arg.starts_with('-') && prompt.is_none() => {
+                prompt = Some(arg.to_string());
+            }
             flag => bail!("unknown flag `{flag}` for `tender gen`"),
         }
         i += 1;
@@ -297,7 +353,7 @@ fn cmd_gen(rest: &[String]) -> Result<i32> {
 
     let prompt = prompt
         .filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| anyhow!("--prompt is required"))?;
+        .ok_or_else(|| anyhow!("--prompt (or positional prompt) is required"))?;
     let out_path = out_path.ok_or_else(|| anyhow!("--out is required"))?;
 
     let req = GenRequest {
@@ -308,37 +364,60 @@ fn cmd_gen(rest: &[String]) -> Result<i32> {
         aspect_ratio,
         image_size,
         tag,
+        allow_paid: allow_paid || dry_run,
     };
     let (spec, _) = preflight_check(&req, &cfg)?;
 
-    let has_key = std::env::var("NANO_BANANA_API_KEY").is_ok_and(|k| !k.trim().is_empty());
-    if !has_key {
-        if std::env::var_os("TENDER_BROKER_WRAPPED").is_some() {
-            bail!("NANO_BANANA_API_KEY is missing even inside broker exec");
+    if dry_run {
+        let agy = scan_antigravity_now(&cfg);
+        let ultra_guard = if agy.on_cooldown || agy.remaining == 0 {
+            "open (Antigravity on cooldown)".to_string()
+        } else if allow_paid {
+            "open (--allow-paid)".to_string()
+        } else {
+            format!(
+                "gated (~{} Ultra left; use image-generator or pass --allow-paid)",
+                agy.remaining
+            )
+        };
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "model": spec.id,
+                    "aspect_ratio": req.aspect_ratio,
+                    "image_size": req.image_size,
+                    "out_path": req.out_path,
+                    "est_cost_usd": spec.est_1k_std_usd,
+                    "ultra_guard": ultra_guard,
+                }))?
+            );
+        } else {
+            println!(
+                "dry-run: 1 image via {} ({} {}, ~${:.3} standard) -> {} [{}]",
+                spec.id,
+                req.image_size,
+                req.aspect_ratio,
+                spec.est_1k_std_usd,
+                req.out_path.display(),
+                ultra_guard
+            );
         }
-        let exe = std::env::current_exe().context("locating tender executable")?;
-        let tag_note = req
-            .tag
-            .as_deref()
-            .map(|t| format!(" [{t}]"))
-            .unwrap_or_default();
-        let reason = format!("Generate Nano Banana image ({}{tag_note})", spec.id);
-        let status = Command::new("broker")
-            .args([
-                "exec",
-                "--request",
-                "--reason",
-                &reason,
-                "NANO_BANANA_API_KEY",
-                "--",
-            ])
-            .arg(exe)
-            .arg("gen")
-            .args(rest)
-            .env("TENDER_BROKER_WRAPPED", "1")
-            .status()
-            .context("running `broker exec` for NANO_BANANA_API_KEY")?;
-        return Ok(status.code().unwrap_or(1));
+        return Ok(0);
+    }
+
+    let tag_note = req
+        .tag
+        .as_deref()
+        .map(|t| format!(" [{t}]"))
+        .unwrap_or_default();
+    let reason = format!("Generate Nano Banana image ({}{tag_note})", spec.id);
+    let mut wrapped_args = Vec::with_capacity(rest.len() + 1);
+    wrapped_args.push("gen".to_string());
+    wrapped_args.extend(rest.iter().cloned());
+    if let Some(code) = run_with_broker(&wrapped_args, &reason)? {
+        return Ok(code);
     }
 
     let res = generate(&req, &cfg)?;
@@ -361,17 +440,523 @@ fn cmd_gen(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn cmd_batch(rest: &[String]) -> Result<i32> {
+    let Some(sub) = rest.first() else {
+        bail!("usage: tender batch <submit|status|collect|cancel> ...");
+    };
+    let tail = &rest[1..];
+    match sub.as_str() {
+        "submit" => cmd_batch_submit(tail),
+        "status" => cmd_batch_status(tail),
+        "collect" => cmd_batch_collect(tail),
+        "cancel" => cmd_batch_cancel(tail),
+        other => {
+            bail!("unknown batch subcommand `{other}` (expected submit|status|collect|cancel)")
+        }
+    }
+}
+
+fn cmd_batch_submit(rest: &[String]) -> Result<i32> {
+    let cfg = Config::load(&paths::config_file())?;
+    let mut manifest_arg: Option<String> = None;
+    let mut model = cfg.default_model.clone();
+    let mut aspect = "1:1".to_string();
+    let mut size = "1K".to_string();
+    let mut tag: Option<String> = None;
+    let mut display_name: Option<String> = None;
+    let mut force_file_mode = false;
+    let mut wait = false;
+    let mut poll_secs: u64 = 15;
+    let mut allow_paid = false;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = rest
+                    .get(i)
+                    .ok_or_else(|| anyhow!("missing --model value"))?
+                    .clone();
+            }
+            "--aspect" | "--aspect-ratio" => {
+                i += 1;
+                aspect = rest
+                    .get(i)
+                    .ok_or_else(|| anyhow!("missing --aspect value"))?
+                    .clone();
+            }
+            "--size" | "--image-size" => {
+                i += 1;
+                size = rest
+                    .get(i)
+                    .ok_or_else(|| anyhow!("missing --size value"))?
+                    .clone();
+            }
+            "--tag" => {
+                i += 1;
+                tag = Some(
+                    rest.get(i)
+                        .ok_or_else(|| anyhow!("missing --tag value"))?
+                        .clone(),
+                );
+            }
+            "--name" | "--display-name" => {
+                i += 1;
+                display_name = Some(
+                    rest.get(i)
+                        .ok_or_else(|| anyhow!("missing --name value"))?
+                        .clone(),
+                );
+            }
+            "--file-mode" => force_file_mode = true,
+            "--wait" => wait = true,
+            "--poll-secs" => {
+                i += 1;
+                let parsed: u64 = rest
+                    .get(i)
+                    .ok_or_else(|| anyhow!("missing --poll-secs value"))?
+                    .parse()
+                    .context("invalid --poll-secs value")?;
+                poll_secs = parsed.clamp(5, 60);
+            }
+            "--allow-paid" => allow_paid = true,
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            arg if (arg == "-" || !arg.starts_with('-')) && manifest_arg.is_none() => {
+                manifest_arg = Some(arg.to_string());
+            }
+            flag => bail!("unknown flag `{flag}` for `tender batch submit`"),
+        }
+        i += 1;
+    }
+
+    let manifest_spec = manifest_arg
+        .ok_or_else(|| anyhow!("usage: tender batch submit <manifest.jsonl|-> [flags]"))?;
+    let cwd = std::env::current_dir().context("determining current directory")?;
+    let raw_manifest = if manifest_spec == "-" {
+        use std::io::Read;
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("reading batch manifest from stdin")?;
+        s
+    } else {
+        std::fs::read_to_string(&manifest_spec)
+            .with_context(|| format!("reading batch manifest {manifest_spec}"))?
+    };
+
+    let items = parse_manifest(&raw_manifest, &cwd, &aspect, &size, tag.as_deref())?;
+    let (spec, _, est_batch_usd) = batch_preflight(&items, &model, allow_paid || dry_run, &cfg)?;
+    let est_std_usd = if spec.batch_multiplier > 0.0 {
+        est_batch_usd / spec.batch_multiplier
+    } else {
+        est_batch_usd
+    };
+
+    if dry_run {
+        let mode = if force_file_mode {
+            "file"
+        } else {
+            "inline-or-file"
+        };
+        let agy = scan_antigravity_now(&cfg);
+        let ultra_guard = if agy.on_cooldown || agy.remaining == 0 {
+            "open (Antigravity on cooldown)".to_string()
+        } else if allow_paid {
+            "open (--allow-paid)".to_string()
+        } else {
+            format!(
+                "gated (~{} Ultra left; use image-generator or pass --allow-paid)",
+                agy.remaining
+            )
+        };
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "count": items.len(),
+                    "model": spec.id,
+                    "mode": mode,
+                    "est_batch_usd": est_batch_usd,
+                    "est_standard_usd": est_std_usd,
+                    "batch_multiplier": spec.batch_multiplier,
+                    "ultra_guard": ultra_guard,
+                }))?
+            );
+        } else {
+            println!(
+                "dry-run: {} image(s) via {} ({}) | est batch ~${:.3} (vs ~${:.3} standard) [{}]",
+                items.len(),
+                spec.id,
+                mode,
+                est_batch_usd,
+                est_std_usd,
+                ultra_guard
+            );
+        }
+        return Ok(0);
+    }
+
+    let has_key = std::env::var("NANO_BANANA_API_KEY").is_ok_and(|k| !k.trim().is_empty());
+    if !has_key {
+        let mut temp_file: Option<PathBuf> = None;
+        let mut forwarded = Vec::with_capacity(rest.len() + 2);
+        forwarded.push("batch".to_string());
+        forwarded.push("submit".to_string());
+
+        let mut replaced_stdin = false;
+        for arg in rest {
+            if manifest_spec == "-" && arg == "-" && !replaced_stdin {
+                std::fs::create_dir_all(paths::runtime_dir())?;
+                let tmp =
+                    paths::runtime_dir().join(format!("batch-stdin-{}.jsonl", std::process::id()));
+                let resolved_jsonl = items
+                    .iter()
+                    .map(|it| {
+                        json!({
+                            "key": it.key,
+                            "prompt": it.prompt,
+                            "out": it.out_path,
+                            "aspect": it.aspect_ratio,
+                            "size": it.image_size,
+                            "refs": it.refs,
+                            "tag": it.tag,
+                        })
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(&tmp, format!("{resolved_jsonl}\n"))?;
+                forwarded.push(tmp.display().to_string());
+                temp_file = Some(tmp);
+                replaced_stdin = true;
+            } else {
+                forwarded.push(arg.clone());
+            }
+        }
+
+        let tag_note = tag
+            .as_deref()
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
+        let reason = format!(
+            "Submit Nano Banana batch ({} images, {}{tag_note})",
+            items.len(),
+            spec.id
+        );
+        let res = run_with_broker(&forwarded, &reason);
+        if let Some(tmp) = temp_file {
+            let _ = std::fs::remove_file(tmp);
+        }
+        if let Some(code) = res? {
+            return Ok(code);
+        }
+    }
+
+    let record = submit_batch(
+        &items,
+        spec.id,
+        display_name.as_deref(),
+        tag.as_deref(),
+        force_file_mode,
+        allow_paid,
+        &cfg,
+    )?;
+
+    if !wait {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        } else {
+            println!(
+                "submitted {} ({} items, {}, mode={}) | next: `tender batch collect {}`",
+                record.batch_name,
+                record.items.len(),
+                record.model,
+                record.input_mode,
+                record.short_id
+            );
+        }
+        return Ok(0);
+    }
+
+    eprintln!(
+        "submitted {} ({} items); polling every {poll_secs}s...",
+        record.batch_name,
+        record.items.len()
+    );
+    let mut current = record;
+    while !is_terminal_state(&current.state) {
+        std::thread::sleep(Duration::from_secs(poll_secs));
+        let (updated, _) = poll_batch(&current.short_id, &cfg)?;
+        current = updated;
+        eprintln!("batch {}: {}", current.short_id, current.state);
+    }
+
+    if !is_succeeded_state(&current.state) {
+        let err = current
+            .last_error
+            .as_deref()
+            .unwrap_or("batch did not succeed");
+        bail!(
+            "batch {} ended in {}: {err}",
+            current.short_id,
+            current.state
+        );
+    }
+
+    let summary = collect_batch(&current.short_id, &cfg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "collected {}: {} ok, {} failed (${:.4} spent; wallet ${:.2} left)",
+            summary.batch_name,
+            summary.succeeded_count,
+            summary.failed_count,
+            summary.total_cost_usd,
+            summary.wallet_remaining_usd
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_batch_status(rest: &[String]) -> Result<i32> {
+    let cfg = Config::load(&paths::config_file())?;
+    let mut id: Option<String> = None;
+    let mut local_only = false;
+    let mut as_json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--local" => local_only = true,
+            "--json" => as_json = true,
+            s if !s.starts_with('-') && id.is_none() => id = Some(s.to_string()),
+            other => bail!("unknown argument `{other}` for `tender batch status`"),
+        }
+    }
+
+    if local_only {
+        if let Some(id) = id {
+            let job = load_job(&paths::batches_dir(), &id)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            } else {
+                println!(
+                    "{} | {} | {} | items={} | collected={}",
+                    job.short_id,
+                    job.state,
+                    job.model,
+                    job.items.len(),
+                    job.collected_at.is_some()
+                );
+            }
+        } else {
+            let jobs = load_all_jobs(&paths::batches_dir());
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&jobs)?);
+            } else if jobs.is_empty() {
+                println!(
+                    "no local batches tracked ({})",
+                    paths::batches_dir().display()
+                );
+            } else {
+                for job in jobs {
+                    let tag = job.tag.as_deref().unwrap_or("-");
+                    println!(
+                        "{} | {} | {} | items={} | collected={} | {tag}",
+                        job.short_id,
+                        job.state,
+                        job.model,
+                        job.items.len(),
+                        job.collected_at.is_some()
+                    );
+                }
+            }
+        }
+        return Ok(0);
+    }
+
+    let local_jobs = load_all_jobs(&paths::batches_dir());
+    let pending_ids: Vec<String> = if let Some(target) = &id {
+        vec![target.clone()]
+    } else {
+        local_jobs
+            .iter()
+            .filter(|j| j.collected_at.is_none() && !is_failed_like_state(&j.state))
+            .map(|j| j.short_id.clone())
+            .collect()
+    };
+
+    if pending_ids.is_empty() {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&local_jobs)?);
+        } else if local_jobs.is_empty() {
+            println!(
+                "no local batches tracked ({})",
+                paths::batches_dir().display()
+            );
+        } else {
+            for job in local_jobs {
+                println!(
+                    "{} | {} | {} | items={} | collected={}",
+                    job.short_id,
+                    job.state,
+                    job.model,
+                    job.items.len(),
+                    job.collected_at.is_some()
+                );
+            }
+        }
+        return Ok(0);
+    }
+
+    let mut wrapped = vec!["batch".to_string(), "status".to_string()];
+    wrapped.extend(rest.iter().cloned());
+    if let Some(code) = run_with_broker(&wrapped, "Check Gemini batch job status")? {
+        return Ok(code);
+    }
+
+    let mut polled = Vec::new();
+    for bid in pending_ids {
+        let (rec, _) = poll_batch(&bid, &cfg)?;
+        polled.push(rec);
+    }
+
+    if as_json {
+        if id.is_some() && polled.len() == 1 {
+            println!("{}", serde_json::to_string_pretty(&polled[0])?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&polled)?);
+        }
+    } else {
+        for rec in polled {
+            println!(
+                "{} | {} | {} | items={} | collected={}",
+                rec.short_id,
+                rec.state,
+                rec.model,
+                rec.items.len(),
+                rec.collected_at.is_some()
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_batch_collect(rest: &[String]) -> Result<i32> {
+    let cfg = Config::load(&paths::config_file())?;
+    let mut id: Option<String> = None;
+    let mut all = false;
+    let mut as_json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--all" => all = true,
+            "--json" => as_json = true,
+            s if !s.starts_with('-') && id.is_none() => id = Some(s.to_string()),
+            other => bail!("unknown argument `{other}` for `tender batch collect`"),
+        }
+    }
+    if id.is_none() && !all {
+        bail!("usage: tender batch collect <id> | --all [--json]");
+    }
+
+    let mut wrapped = vec!["batch".to_string(), "collect".to_string()];
+    wrapped.extend(rest.iter().cloned());
+    if let Some(code) = run_with_broker(&wrapped, "Collect finished Nano Banana batch images")? {
+        return Ok(code);
+    }
+
+    if let Some(bid) = id {
+        let summary = collect_batch(&bid, &cfg)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else if summary.already_collected {
+            println!(
+                "batch {} already collected ({} ok, {} failed, ${:.4})",
+                summary.short_id,
+                summary.succeeded_count,
+                summary.failed_count,
+                summary.total_cost_usd
+            );
+        } else {
+            println!(
+                "collected {}: {} ok, {} failed (${:.4} spent; wallet ${:.2} left)",
+                summary.batch_name,
+                summary.succeeded_count,
+                summary.failed_count,
+                summary.total_cost_usd,
+                summary.wallet_remaining_usd
+            );
+        }
+        return Ok(0);
+    }
+
+    let uncollected: Vec<_> = load_all_jobs(&paths::batches_dir())
+        .into_iter()
+        .filter(|j| j.collected_at.is_none() && !is_failed_like_state(&j.state))
+        .collect();
+    if uncollected.is_empty() {
+        if as_json {
+            println!("[]");
+        } else {
+            println!("no uncollected batches");
+        }
+        return Ok(0);
+    }
+
+    let mut summaries = Vec::new();
+    for job in uncollected {
+        let (polled, _) = poll_batch(&job.short_id, &cfg)?;
+        if is_succeeded_state(&polled.state) {
+            let s = collect_batch(&polled.short_id, &cfg)?;
+            if !as_json {
+                println!(
+                    "collected {}: {} ok, {} failed (${:.4})",
+                    s.short_id, s.succeeded_count, s.failed_count, s.total_cost_usd
+                );
+            }
+            summaries.push(s);
+        } else if !as_json {
+            println!("still pending {}: {}", polled.short_id, polled.state);
+        }
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summaries)?);
+    }
+    Ok(0)
+}
+
+fn cmd_batch_cancel(rest: &[String]) -> Result<i32> {
+    let cfg = Config::load(&paths::config_file())?;
+    let id = rest
+        .first()
+        .filter(|s| !s.starts_with('-'))
+        .ok_or_else(|| anyhow!("usage: tender batch cancel <id>"))?;
+    let mut wrapped = vec!["batch".to_string(), "cancel".to_string()];
+    wrapped.extend(rest.iter().cloned());
+    if let Some(code) = run_with_broker(&wrapped, "Cancel Nano Banana batch job")? {
+        return Ok(code);
+    }
+    let rec = cancel_batch(id, &cfg)?;
+    println!("cancelled {} ({})", rec.batch_name, rec.state);
+    Ok(0)
+}
+
 fn cmd_status(rest: &[String]) -> Result<i32> {
     let as_json = rest.iter().any(|a| a == "--json");
     let cfg = Config::load(&paths::config_file())?;
     let now = Utc::now();
     let mut scanner = TranscriptScanner::default();
-    let (agy, state, wallet) = snapshot_all(&mut scanner, &cfg, now)?;
+    let (agy, state, wallet, pending_batches) = snapshot_all(&mut scanner, &cfg, now)?;
     let lamp = Lamp::build(&agy, &wallet, &cfg, now);
 
     if as_json {
         let payload = json!({
             "lamp": lamp,
+            "pending_batches": pending_batches,
             "antigravity": {
                 "used": agy.used,
                 "estimated_cap": agy.estimated_cap,
@@ -434,8 +1019,13 @@ fn cmd_status(rest: &[String]) -> Result<i32> {
         wallet.remaining_usd,
         wallet.calls_in_cycle
     );
+    let batch_note = if pending_batches > 0 {
+        format!(" | pending_batches: {pending_batches}")
+    } else {
+        String::new()
+    };
     println!(
-        "API control: {} | today: ${:.4} ({} calls) | active_in_flight: {}",
+        "API control: {} | today: ${:.4} ({} calls) | active_in_flight: {}{batch_note}",
         if wallet.api_locked {
             "LOCKED"
         } else {

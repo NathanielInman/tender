@@ -7,8 +7,9 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 ## Features
 
 - **Antigravity 5h fuel watch:** Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` (and `~/.gemini/antigravity/brain`) with an mtime-cached parser to estimate remaining capacity and capture exact `quotaResetTimeStamp` values on `429 QUOTA_EXHAUSTED`.
-- **Image-only API wrapper (`tender gen`):** Only allows `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`. Reads only `NANO_BANANA_API_KEY` (auto-wrapping with `broker exec --request`) so text/reasoning compute models and `GEMINI_API_KEY` are never touched.
-- **Exact Prepay saturation ledger:** Computes dollar cost directly from `usage` (`total_input_tokens`, `output_tokens_by_modality`, `total_thought_tokens`, `service_tier`), tracks `$spent / $deposit`, and halts immediately on local cap, kill-switch lock, or `HTTP 402`.
+- **Ultra-first & image-only API wrapper (`tender gen`, `tender batch`):** Refuses paid API calls while Antigravity's Ultra 5h bucket still has included headroom (unless `--allow-paid` is passed), restricts models to `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`, and reads only `NANO_BANANA_API_KEY` via `broker exec --request`. `tender batch` submits async Gemini Batch API jobs at 50% off standard pricing on `gemini-nano-banana-2.1` and `gemini-3.1-flash-lite-image`.
+- **Exact Prepay saturation ledger:** Computes dollar cost directly from `usage` / `usageMetadata` (`service_tier`), tracks `$spent / $deposit`, and halts immediately on local cap, kill-switch lock, or `HTTP 402`.
+- **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
 - **Waybar lamp + GTK4 drawer (`tender-board`):** Six clear states in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, plus `locked`). Click opens the anchored `bar-anchor` drawer (`Overview` and `Ledger`); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
 
 ## Commands
@@ -17,8 +18,13 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 tender bar                                   # Waybar JSON stream
 tender toggle [--center]                     # Toggle GTK4 drawer
 tender status [--json]                       # Show 5h bucket + Prepay wallet
-tender gen --prompt "..." --out out.png      # Paid Gemini API generation via broker
-  [--model gemini-nano-banana-2.1] [--ref img.png]... [--aspect 1:1] [--size 1K] [--tag name]
+tender gen [-p|--prompt] "..." -o out.png    # Paid Gemini API generation via broker
+  [--model gemini-nano-banana-2.1] [--ref img.png]... [--aspect 1:1] [--size 1K] [--tag name] [--allow-paid] [--dry-run]
+tender batch submit <manifest.jsonl|->       # Async batch (50% off NB 2.1 / Lite)
+  [--model ...] [--size 1K] [--aspect 1:1] [--tag name] [--wait] [--allow-paid] [--dry-run]
+tender batch status [<id>] [--local]         # Poll remote or inspect local batch jobs
+tender batch collect [<id>|--all]            # Download images and log discounted costs
+tender batch cancel <id>                     # Cancel a running batch job
 tender lock | unlock | lock-toggle           # API kill-switch
 tender deposit <usd> [--reset-spent]         # Set Prepay deposit (optionally new cycle)
 tender topup <usd>                           # Add USD to deposit and clear 402 block

@@ -73,6 +73,10 @@ pub fn active_dir() -> PathBuf {
     runtime_dir().join("active")
 }
 
+pub fn batches_dir() -> PathBuf {
+    state_dir().join("batches")
+}
+
 pub fn waybar_dir() -> PathBuf {
     config_home().join("waybar")
 }

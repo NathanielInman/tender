@@ -421,7 +421,8 @@ impl Drawer {
         );
         let state = State::load(&paths::state_file(), &cfg).unwrap_or_default();
         let entries = load_ledger(&paths::ledger_file()).unwrap_or_default();
-        let active = count_active_markers(&paths::active_dir());
+        let active = count_active_markers(&paths::active_dir())
+            + tender_core::batch::count_pending_batches(&paths::batches_dir());
         let wallet = summarize_wallet(&state, &entries, &cfg, now, active);
 
         self.update_header(&agy, &wallet, &cfg);
