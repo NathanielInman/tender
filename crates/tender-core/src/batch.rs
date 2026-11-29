@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::api::{
-    detect_mime, http_agent, notify_board_refresh, preflight_wallet_and_ultra, require_api_key,
+    MAX_BATCH_RESPONSE_BYTES, MAX_CONTROL_RESPONSE_BYTES, detect_mime, http_agent,
+    notify_board_refresh, preflight_wallet_and_ultra, read_body_string, require_api_key,
     write_decoded_image,
 };
 use crate::config::Config;
@@ -406,7 +407,7 @@ fn upload_jsonl_file(
 
     let start_status = start_resp.status().as_u16();
     if !(200..300).contains(&start_status) {
-        let body = start_resp.body_mut().read_to_string().unwrap_or_default();
+        let body = read_body_string(start_resp.body_mut(), MAX_CONTROL_RESPONSE_BYTES)?;
         bail!("Files API upload start failed (HTTP {start_status}): {body}");
     }
 
@@ -426,7 +427,7 @@ fn upload_jsonl_file(
         .context("uploading batch JSONL to Gemini Files API")?;
 
     let fin_status = fin_resp.status().as_u16();
-    let fin_body = fin_resp.body_mut().read_to_string().unwrap_or_default();
+    let fin_body = read_body_string(fin_resp.body_mut(), MAX_CONTROL_RESPONSE_BYTES)?;
     if !(200..300).contains(&fin_status) {
         bail!("Files API upload finalize failed (HTTP {fin_status}): {fin_body}");
     }
@@ -564,7 +565,7 @@ pub fn submit_batch(
         .context("sending batchGenerateContent request")?;
 
     let status = resp.status().as_u16();
-    let raw_body = resp.body_mut().read_to_string().unwrap_or_default();
+    let raw_body = read_body_string(resp.body_mut(), MAX_CONTROL_RESPONSE_BYTES)?;
 
     if !(200..300).contains(&status) {
         let err_summary = format!("HTTP {status}: {raw_body}");
@@ -672,7 +673,7 @@ pub fn poll_batch(id: &str, _cfg: &Config) -> Result<(BatchJobRecord, Value)> {
         .with_context(|| format!("polling {batch_name}"))?;
 
     let status = resp.status().as_u16();
-    let raw_body = resp.body_mut().read_to_string().unwrap_or_default();
+    let raw_body = read_body_string(resp.body_mut(), MAX_BATCH_RESPONSE_BYTES)?;
     if !(200..300).contains(&status) {
         bail!("GET {batch_name} failed (HTTP {status}): {raw_body}");
     }
@@ -791,7 +792,7 @@ fn download_responses_file(api_key: &str, file_name: &str) -> Result<Vec<Value>>
         .with_context(|| format!("downloading batch responses from {path}"))?;
 
     let status = resp.status().as_u16();
-    let raw_body = resp.body_mut().read_to_string().unwrap_or_default();
+    let raw_body = read_body_string(resp.body_mut(), MAX_BATCH_RESPONSE_BYTES)?;
     if !(200..300).contains(&status) {
         bail!("Files API download `{path}` failed (HTTP {status}): {raw_body}");
     }
@@ -1144,7 +1145,7 @@ pub fn cancel_batch(id: &str, _cfg: &Config) -> Result<BatchJobRecord> {
         .with_context(|| format!("cancelling {batch_name}"))?;
 
     let status = resp.status().as_u16();
-    let raw_body = resp.body_mut().read_to_string().unwrap_or_default();
+    let raw_body = read_body_string(resp.body_mut(), MAX_CONTROL_RESPONSE_BYTES)?;
     if !(200..300).contains(&status) {
         bail!("cancel {batch_name} failed (HTTP {status}): {raw_body}");
     }

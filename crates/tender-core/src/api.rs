@@ -180,12 +180,24 @@ pub(crate) fn require_api_key() -> Result<String> {
     Ok(trimmed)
 }
 
+// ureq v3 defaults read_to_string() to a 10 MiB limit; raise limits explicitly by endpoint type.
+pub(crate) const MAX_CONTROL_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BATCH_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
     let agent_cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
         .build();
     agent_cfg.into()
+}
+
+pub(crate) fn read_body_string(body: &mut ureq::Body, max_bytes: u64) -> Result<String> {
+    body.with_config()
+        .limit(max_bytes)
+        .read_to_string()
+        .with_context(|| format!("reading HTTP response body (limit {max_bytes} bytes)"))
 }
 
 pub(crate) fn write_decoded_image(
@@ -275,7 +287,7 @@ pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
         .context("sending request to Gemini Interactions API")?;
 
     let status = resp.status().as_u16();
-    let raw_body = resp.body_mut().read_to_string().unwrap_or_default();
+    let raw_body = read_body_string(resp.body_mut(), MAX_IMAGE_RESPONSE_BYTES)?;
     let now = Utc::now();
 
     if status != 200 {
@@ -403,5 +415,16 @@ mod tests {
         let on_cd = agy_with(0, true);
         assert!(check_ultra_guard(&on_cd, false).is_ok());
         assert!(check_ultra_guard(&on_cd, true).is_ok());
+    }
+
+    #[test]
+    fn read_body_string_exceeds_default_10mib_and_errors_over_limit() {
+        let mut big_body = ureq::Body::builder().data(vec![b'a'; 11 * 1024 * 1024]);
+        let s = read_body_string(&mut big_body, MAX_IMAGE_RESPONSE_BYTES)
+            .expect("11 MiB body should succeed within 64 MiB limit");
+        assert_eq!(s.len(), 11 * 1024 * 1024);
+
+        let mut too_big = ureq::Body::builder().data(vec![b'b'; 1024]);
+        assert!(read_body_string(&mut too_big, 512).is_err());
     }
 }
