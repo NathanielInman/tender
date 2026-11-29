@@ -7,9 +7,9 @@ use crate::antigravity::AntigravityStatus;
 use crate::config::Config;
 use crate::ledger::WalletSummary;
 
-/// Monochrome spark glyph (`✦`, `U+2726`) and reset loop (`↻`, `U+21BB`).
-pub const SPARK: &str = "\u{2726}";
-pub const RESET_GLYPH: &str = "\u{21bb}";
+/// Monochrome spark glyph (Nerd Font `nf-md-star_four_points`, `U+F0AE2`) and reset loop (`nf-md-refresh`, `U+F0450`).
+pub const SPARK: &str = "\u{f0ae2}";
+pub const RESET_GLYPH: &str = "\u{f0450}";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lamp {
