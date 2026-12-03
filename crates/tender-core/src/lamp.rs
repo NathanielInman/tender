@@ -3,9 +3,9 @@
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::antigravity::AntigravityStatus;
 use crate::config::Config;
 use crate::ledger::WalletSummary;
+use crate::snapshot::Snapshot;
 
 /// Monochrome spark glyph (Nerd Font `nf-md-star_four_points`, `U+F0AE2`) and reset loop (`nf-md-refresh`, `U+F0450`).
 pub const SPARK: &str = "\u{f0ae2}";
@@ -34,13 +34,94 @@ pub fn format_duration_hm(secs: i64) -> String {
     }
 }
 
+/// What the lamp, the drawer's chip and its banner all say. One order, decided here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Error,
+    ApiCritical,
+    ApiActive,
+    Cooldown,
+    Low,
+    Ok,
+    Locked,
+    Idle,
+}
+
+impl Level {
+    pub const ALL: [Level; 8] = [
+        Level::Error,
+        Level::ApiCritical,
+        Level::ApiActive,
+        Level::Cooldown,
+        Level::Low,
+        Level::Ok,
+        Level::Locked,
+        Level::Idle,
+    ];
+
+    pub fn of(snap: &Snapshot, cfg: &Config) -> Self {
+        let (agy, wallet) = (&snap.agy, &snap.wallet);
+        if !snap.problems.is_empty() {
+            Level::Error
+        } else if wallet.is_critical(cfg) {
+            Level::ApiCritical
+        } else if wallet.api_active {
+            Level::ApiActive
+        } else if agy.on_cooldown {
+            Level::Cooldown
+        } else if agy.used > 0 {
+            if agy.is_low(cfg.low_threshold_pct) {
+                Level::Low
+            } else {
+                Level::Ok
+            }
+        } else if wallet.api_locked {
+            Level::Locked
+        } else {
+            Level::Idle
+        }
+    }
+
+    pub fn class(self) -> &'static str {
+        match self {
+            Level::Error => "error",
+            Level::ApiCritical => "api-critical",
+            Level::ApiActive => "api-active",
+            Level::Cooldown => "cooldown",
+            Level::Low => "low",
+            Level::Ok => "ok",
+            Level::Locked => "locked",
+            Level::Idle => "idle",
+        }
+    }
+}
+
+/// Batches that still need something, or `None`.
+pub fn batch_line(wallet: &WalletSummary) -> Option<String> {
+    let a = &wallet.activity;
+    let parts: Vec<String> = [
+        (a.batches_running, "running"),
+        (a.batches_ready, "ready to collect"),
+        (a.batches_unresolved, "with an unknown submit outcome"),
+        (a.batches_stale, "past their deadline"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Batches: {} (~${:.2} reserved)",
+        parts.join(", "),
+        a.reserved_usd
+    ))
+}
+
 impl Lamp {
-    pub fn build(
-        agy: &AntigravityStatus,
-        wallet: &WalletSummary,
-        cfg: &Config,
-        now: DateTime<Utc>,
-    ) -> Self {
+    pub fn build(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Self {
+        let (agy, wallet) = (&snap.agy, &snap.wallet);
         let reset_hhmm = agy.reset_at.map(format_local_hhmm);
         let agy_tip = if agy.on_cooldown {
             let r_str = agy
@@ -101,62 +182,59 @@ impl Lamp {
         };
 
         let hints = "L-click drawer · M-click lock/unlock API · R-click billing";
-        let tooltip = format!("Tender - Nano Banana\n{agy_tip}\n{api_tip}\n{hints}");
+        let mut tip = vec!["Tender - Nano Banana".to_string(), agy_tip, api_tip];
+        tip.extend(batch_line(wallet));
+        tip.extend(snap.problems.iter().cloned());
+        tip.push(hints.to_string());
+        let tooltip = tip.join("\n");
 
-        let (text, class) =
-            if wallet.exhausted_402 || wallet.saturation_pct >= cfg.api_warn_pct as f64 {
-                let txt = if wallet.exhausted_402 {
-                    "API $0 LEFT".to_string()
-                } else {
-                    format!("API ${:.0}/${:.0}", wallet.spent_usd, wallet.deposit_usd)
-                };
-                (txt, "api-critical")
-            } else if wallet.api_active {
-                let txt = match (agy.on_cooldown, reset_hhmm.as_deref()) {
-                    (true, Some(hhmm)) => {
-                        format!(
-                            "API ${:.0}/${:.0} · {RESET_GLYPH}{hhmm}",
-                            wallet.spent_usd, wallet.deposit_usd
-                        )
-                    }
-                    _ => format!("API ${:.0}/${:.0}", wallet.spent_usd, wallet.deposit_usd),
-                };
-                (txt, "api-active")
-            } else if agy.on_cooldown {
-                let hhmm = reset_hhmm.as_deref().unwrap_or("?");
-                let txt = if wallet.api_locked {
-                    format!("{SPARK} {RESET_GLYPH}{hhmm} · LOCK")
-                } else {
-                    format!("{SPARK} {RESET_GLYPH}{hhmm}")
-                };
-                (txt, "cooldown")
-            } else if agy.used > 0 {
-                let pct_left = if agy.estimated_cap > 0 {
-                    (agy.remaining as f64 / agy.estimated_cap as f64) * 100.0
-                } else {
-                    0.0
-                };
-                let lock_sfx = if wallet.api_locked { " · LOCK" } else { "" };
-                if pct_left < cfg.low_threshold_pct as f64 {
-                    let hhmm = reset_hhmm.as_deref().unwrap_or("?");
-                    (
-                        format!("{SPARK} {} · {hhmm}{lock_sfx}", agy.remaining),
-                        "low",
-                    )
-                } else {
-                    (format!("{SPARK} {}{lock_sfx}", agy.remaining), "ok")
-                }
-            } else if wallet.api_locked {
-                (format!("{SPARK} LOCK"), "locked")
-            } else {
-                (SPARK.to_string(), "idle")
-            };
+        let api_amount = format!("API ${:.0}/${:.0}", wallet.spent_usd, wallet.deposit_usd);
+        let level = Level::of(snap, cfg);
+        let text = match level {
+            Level::Error => format!("{SPARK} !"),
+            Level::ApiCritical if wallet.exhausted_402 => "API $0 LEFT".to_string(),
+            Level::ApiCritical => api_amount,
+            Level::ApiActive => match (agy.on_cooldown, reset_hhmm.as_deref()) {
+                (true, Some(hhmm)) => format!("{api_amount} · {RESET_GLYPH}{hhmm}"),
+                _ => api_amount,
+            },
+            Level::Cooldown => format!(
+                "{SPARK} {RESET_GLYPH}{}",
+                reset_hhmm.as_deref().unwrap_or("?")
+            ),
+            Level::Low => format!(
+                "{SPARK} {} · {}",
+                agy.remaining,
+                reset_hhmm.as_deref().unwrap_or("?")
+            ),
+            Level::Ok => format!("{SPARK} {}", agy.remaining),
+            Level::Locked => format!("{SPARK} LOCK"),
+            Level::Idle => SPARK.to_string(),
+        };
+        // The kill switch has to show whatever else is going on.
+        let text = if wallet.api_locked && level != Level::Locked {
+            format!("{text} · LOCK")
+        } else {
+            text
+        };
 
         Self {
             text,
-            alt: class.to_string(),
-            class: class.to_string(),
+            alt: level.class().to_string(),
+            class: level.class().to_string(),
             tooltip,
+        }
+    }
+
+    /// State could not be read: say so instead of showing a healthy default.
+    pub fn error(err: &anyhow::Error) -> Self {
+        Self {
+            text: format!("{SPARK} !"),
+            alt: Level::Error.class().to_string(),
+            class: Level::Error.class().to_string(),
+            tooltip: format!(
+                "Tender - cannot read its state\n{err:#}\nPaid calls are refused until this is fixed (`tender doctor`)"
+            ),
         }
     }
 
@@ -191,83 +269,129 @@ impl Lamp {
 mod tests {
     use super::*;
 
-    fn base_agy() -> AntigravityStatus {
-        AntigravityStatus {
-            used: 0,
-            estimated_cap: 107,
-            remaining: 107,
-            window_start: None,
-            reset_at: None,
-            on_cooldown: false,
-            cooldown_model: None,
-            last_429_at: None,
-            scanned_files: 1,
+    use crate::antigravity::AntigravityStatus;
+    use crate::ledger::{Activity, State, summarize_wallet};
+
+    fn base() -> Snapshot {
+        let now = Utc::now();
+        let state = State::default();
+        Snapshot {
+            agy: AntigravityStatus {
+                used: 0,
+                estimated_cap: 107,
+                remaining: 107,
+                window_start: None,
+                reset_at: None,
+                on_cooldown: false,
+                cooldown_model: None,
+                last_429_at: None,
+                scanned_files: 1,
+            },
+            wallet: summarize_wallet(&state, &[], &Config::default(), now, Activity::default()),
+            state,
+            problems: Vec::new(),
         }
     }
 
-    fn base_wallet() -> WalletSummary {
-        WalletSummary {
-            deposit_usd: 100.0,
-            spent_usd: 14.2,
-            remaining_usd: 85.8,
-            saturation_pct: 14.2,
-            calls_in_cycle: 10,
-            today_spent_usd: 14.2,
-            today_calls: 10,
-            in_flight_count: 0,
-            api_active: false,
-            exhausted_402: false,
-            api_locked: false,
-            recent: Vec::new(),
+    fn all_levels() -> Vec<(Level, Snapshot, &'static str)> {
+        let reset = Some(Utc::now() + chrono::Duration::hours(2));
+        let with = |f: &dyn Fn(&mut Snapshot)| {
+            let mut s = base();
+            f(&mut s);
+            s
+        };
+        let used = |s: &mut Snapshot, n: u32| {
+            s.agy.used = n;
+            s.agy.remaining = 107 - n;
+            s.agy.reset_at = reset;
+        };
+        let cooldown = |s: &mut Snapshot| {
+            used(s, 107);
+            s.agy.on_cooldown = true;
+        };
+        vec![
+            (Level::Idle, base(), ""),
+            (Level::Locked, with(&|s| s.wallet.api_locked = true), "LOCK"),
+            (Level::Ok, with(&|s| used(s, 43)), "64"),
+            (Level::Low, with(&|s| used(s, 93)), "14 · "),
+            (Level::Cooldown, with(&cooldown), RESET_GLYPH),
+            (
+                Level::ApiActive,
+                with(&|s| {
+                    cooldown(s);
+                    s.wallet.api_active = true;
+                }),
+                "API $0/$100 · ",
+            ),
+            (
+                Level::ApiCritical,
+                with(&|s| {
+                    s.wallet.api_active = true;
+                    s.wallet.saturation_pct = 92.0;
+                    s.wallet.spent_usd = 92.0;
+                }),
+                "API $92/$100",
+            ),
+            (
+                Level::ApiCritical,
+                with(&|s| s.wallet.exhausted_402 = true),
+                "API $0 LEFT",
+            ),
+            (
+                Level::Error,
+                with(&|s| {
+                    s.problems.push("ledger <damaged>".into());
+                    s.wallet.exhausted_402 = true;
+                }),
+                "!",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_level_has_its_class_and_text() {
+        let cfg = Config::default();
+        for (level, snap, text) in all_levels() {
+            let lamp = Lamp::build(&snap, &cfg, Utc::now());
+            assert_eq!(lamp.class, level.class());
+            assert!(lamp.text.contains(text), "{level:?}: {}", lamp.text);
         }
     }
 
     #[test]
-    fn transitions_across_all_lamp_states() {
+    fn a_lock_always_shows() {
         let cfg = Config::default();
-        let now = Utc::now();
+        for (level, mut snap, _) in all_levels() {
+            snap.wallet.api_locked = true;
+            let lamp = Lamp::build(&snap, &cfg, Utc::now());
+            assert!(lamp.text.contains("LOCK"), "{level:?}: {}", lamp.text);
+        }
+    }
 
-        let idle = Lamp::build(&base_agy(), &base_wallet(), &cfg, now);
-        assert_eq!(idle.class, "idle");
-        assert_eq!(idle.text, SPARK);
+    #[test]
+    fn batches_waiting_to_be_collected_are_named_in_the_tooltip() {
+        let mut snap = base();
+        snap.wallet.activity.batches_ready = 2;
+        let lamp = Lamp::build(&snap, &Config::default(), Utc::now());
+        assert_eq!(lamp.class, "idle");
+        assert!(lamp.tooltip.contains("2 ready to collect"));
+    }
 
-        let mut agy_ok = base_agy();
-        agy_ok.used = 43;
-        agy_ok.remaining = 64;
-        agy_ok.reset_at = Some(now + chrono::Duration::hours(2));
-        let ok = Lamp::build(&agy_ok, &base_wallet(), &cfg, now);
-        assert_eq!(ok.class, "ok");
-        assert_eq!(ok.text, format!("{SPARK} 64"));
+    #[test]
+    fn tooltips_are_valid_markup() {
+        let mut snap = base();
+        snap.problems.push("a <b> & c".into());
+        let lamp = Lamp::build(&snap, &Config::default(), Utc::now()).with_pango_tooltip();
+        assert!(lamp.tooltip.contains("a &lt;b&gt; &amp; c"));
+        assert!(lamp.tooltip.starts_with("<b>Tender"));
+        let err = Lamp::error(&anyhow::anyhow!("bad <json>")).with_pango_tooltip();
+        assert_eq!(err.class, "error");
+        assert!(err.tooltip.contains("&lt;json&gt;"));
+    }
 
-        let mut agy_low = agy_ok.clone();
-        agy_low.used = 93;
-        agy_low.remaining = 14;
-        let low = Lamp::build(&agy_low, &base_wallet(), &cfg, now);
-        assert_eq!(low.class, "low");
-        assert!(low.text.starts_with(&format!("{SPARK} 14 · ")));
-
-        let mut agy_cd = base_agy();
-        agy_cd.used = 107;
-        agy_cd.remaining = 0;
-        agy_cd.on_cooldown = true;
-        agy_cd.reset_at = Some(now + chrono::Duration::hours(2));
-        let cd = Lamp::build(&agy_cd, &base_wallet(), &cfg, now);
-        assert_eq!(cd.class, "cooldown");
-        assert!(cd.text.contains(RESET_GLYPH));
-
-        let mut w_active = base_wallet();
-        w_active.api_active = true;
-        let active = Lamp::build(&agy_cd, &w_active, &cfg, now);
-        assert_eq!(active.class, "api-active");
-        assert!(active.text.starts_with("API $14/$100 · "));
-
-        let mut w_crit = base_wallet();
-        w_crit.spent_usd = 92.0;
-        w_crit.remaining_usd = 8.0;
-        w_crit.saturation_pct = 92.0;
-        w_crit.api_active = true;
-        let crit = Lamp::build(&agy_cd, &w_crit, &cfg, now);
-        assert_eq!(crit.class, "api-critical");
-        assert_eq!(crit.text, "API $92/$100");
+    #[test]
+    fn countdowns_never_go_negative() {
+        assert_eq!(format_duration_hm(-90), "0m");
+        assert_eq!(format_duration_hm(3661), "1h 1m");
     }
 }

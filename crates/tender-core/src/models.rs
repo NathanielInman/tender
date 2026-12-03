@@ -115,6 +115,10 @@ pub struct UsageBreakdown {
 }
 
 impl UsageBreakdown {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Extract token counts from an Interactions API `usage` JSON object.
     pub fn from_interactions_usage(usage: &serde_json::Value) -> Self {
         let input_tokens = usage
@@ -134,12 +138,20 @@ impl UsageBreakdown {
         if let Some(arr) = usage
             .get("output_tokens_by_modality")
             .and_then(|v| v.as_array())
+            .filter(|arr| !arr.is_empty())
         {
             for item in arr {
-                if item.get("modality").and_then(|v| v.as_str()) == Some("image") {
+                if item
+                    .get("modality")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.eq_ignore_ascii_case("image"))
+                {
                     image_output_tokens += item.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 }
             }
+        } else {
+            // No breakdown: price it all as image, the dearer rate.
+            image_output_tokens = total_output;
         }
 
         let non_image_output = total_output.saturating_sub(image_output_tokens);
@@ -191,6 +203,55 @@ impl UsageBreakdown {
             image_output_tokens,
             text_thought_tokens: text_output_tokens.saturating_add(thought_tokens),
         }
+    }
+}
+
+/// Aspect ratios the Nano Banana models take.
+pub const ASPECT_RATIOS: &[&str] = &[
+    "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9",
+    "21:9",
+];
+
+pub fn validate_aspect_ratio(aspect: &str) -> Result<()> {
+    if ASPECT_RATIOS.contains(&aspect) {
+        return Ok(());
+    }
+    bail!(
+        "aspect ratio `{aspect}` is not supported (supported: {})",
+        ASPECT_RATIOS.join(", ")
+    )
+}
+
+/// Tokens one reference image can add to the input.
+const REF_IMAGE_TOKENS: f64 = 1120.0;
+
+/// Estimated cost of one image before it is bought.
+pub fn estimate_cost_usd(spec: &ImageModelSpec, tier: &str, size: &str, refs: usize) -> f64 {
+    let scale = match size {
+        "2K" => 1.5,
+        "4K" => 2.25,
+        _ => 1.0,
+    };
+    let batch = tier.eq_ignore_ascii_case("batch");
+    let (base, mult) = if batch {
+        (spec.est_1k_batch_usd, spec.batch_multiplier)
+    } else {
+        (spec.est_1k_std_usd, 1.0)
+    };
+    base * scale + refs as f64 * REF_IMAGE_TOKENS * spec.input_per_m * mult / 1_000_000.0
+}
+
+/// Cost of a response from its usage, or the estimate (and `true`) when it reported none.
+pub fn cost_or_estimate(
+    spec: &ImageModelSpec,
+    tier: &str,
+    usage: &UsageBreakdown,
+    estimate: f64,
+) -> (f64, bool) {
+    if usage.is_empty() {
+        (estimate, true)
+    } else {
+        (compute_cost_usd(spec, tier, usage), false)
     }
 }
 
@@ -278,5 +339,39 @@ mod tests {
         assert_eq!(u2.input_tokens, 20);
         assert_eq!(u2.image_output_tokens, 1120);
         assert_eq!(u2.text_thought_tokens, 500);
+    }
+
+    #[test]
+    fn interactions_usage_without_a_breakdown_is_priced_as_image() {
+        let spec = resolve_model("nb2.1").unwrap();
+        for usage in [
+            serde_json::json!({"total_output_tokens": 1120}),
+            serde_json::json!({"total_output_tokens": 1120, "output_tokens_by_modality": []}),
+            serde_json::json!({"total_output_tokens": 1120,
+                "output_tokens_by_modality": [{"modality": "IMAGE", "tokens": 1120}]}),
+        ] {
+            let u = UsageBreakdown::from_interactions_usage(&usage);
+            let cost = compute_cost_usd(spec, "standard", &u);
+            assert!((cost - 0.0336).abs() < 1e-9, "{usage} cost {cost}");
+        }
+    }
+
+    #[test]
+    fn estimates_grow_with_size_and_references_and_stand_in_for_missing_usage() {
+        let spec = resolve_model("nb2.1").unwrap();
+        let k1 = estimate_cost_usd(spec, "standard", "1K", 0);
+        assert!((k1 - 0.041).abs() < 1e-9);
+        assert!(estimate_cost_usd(spec, "standard", "4K", 0) > 2.0 * k1);
+        assert!(estimate_cost_usd(spec, "standard", "1K", 3) > k1);
+        assert!(estimate_cost_usd(spec, "batch", "1K", 3) < k1);
+        let none = UsageBreakdown::default();
+        assert_eq!(cost_or_estimate(spec, "standard", &none, k1), (k1, true));
+    }
+
+    #[test]
+    fn aspect_ratios_are_checked() {
+        assert!(validate_aspect_ratio("16:9").is_ok());
+        assert!(validate_aspect_ratio("17:3").is_err());
+        assert!(validate_aspect_ratio("bogus").is_err());
     }
 }

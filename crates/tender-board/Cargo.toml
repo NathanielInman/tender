@@ -14,6 +14,7 @@ name = "tender-board"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
 async-channel.workspace = true
 bar-anchor = { workspace = true, features = ["gtk"] }
 chrono.workspace = true

@@ -1,8 +1,9 @@
 //! Drawer CSS loading plus optional Waybar palette and font inheritance.
 
 use gtk::gdk::Display;
+use std::cell::RefCell;
 use tender_core::config::Config;
-use tender_core::paths;
+use tender_core::paths::Paths;
 use tender_core::waybar::{self, BarTheme};
 
 pub const STYLE_CSS: &str = include_str!("style.css");
@@ -64,50 +65,66 @@ fn waybar_overrides(theme: &BarTheme, cfg: &Config) -> String {
     if let Some(f) = font
         && !f.is_empty()
     {
+        // Unquoted, a name that starts with a digit is not valid CSS.
+        let name: String = f
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\\' | '\n'))
+            .collect();
         lines.push(format!(
-            "window.tender, window.tender * {{ font-family: {f}; }}"
+            "window.tender, window.tender * {{ font-family: \"{name}\"; }}"
         ));
     }
     lines.join("\n")
 }
 
+thread_local! {
+    /// What `apply` installed last time, so applying again replaces instead of piling up.
+    static INSTALLED: RefCell<Vec<gtk::CssProvider>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Install the built-in stylesheet plus Waybar and user overrides on the default display.
-pub fn apply(cfg: &Config) {
+pub fn apply(cfg: &Config, paths: &Paths) {
     let Some(display) = Display::default() else {
         return;
     };
-
-    let base = gtk::CssProvider::new();
-    base.load_from_string(STYLE_CSS);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &base,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-
+    let app = gtk::STYLE_PROVIDER_PRIORITY_APPLICATION;
+    let mut sheets = vec![(STYLE_CSS.to_string(), app)];
     if cfg.theme_sync.from == "waybar"
         && let Some(wb) = waybar::load_theme()
     {
-        let css = waybar_overrides(&wb, cfg);
-        if !css.is_empty() {
-            let p = gtk::CssProvider::new();
-            p.load_from_string(&css);
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &p,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-            );
-        }
+        sheets.push((waybar_overrides(&wb, cfg), app + 1));
+    }
+    if let Ok(raw) = std::fs::read_to_string(paths.style_file()) {
+        sheets.push((raw, gtk::STYLE_PROVIDER_PRIORITY_USER));
     }
 
-    let user_style = paths::style_file();
-    if let Ok(raw) = std::fs::read_to_string(&user_style) {
-        let p = gtk::CssProvider::new();
-        p.load_from_string(&raw);
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &p,
-            gtk::STYLE_PROVIDER_PRIORITY_USER,
-        );
+    let new: Vec<gtk::CssProvider> = sheets
+        .into_iter()
+        .filter(|(css, _)| !css.is_empty())
+        .map(|(css, priority)| {
+            let p = gtk::CssProvider::new();
+            p.load_from_string(&css);
+            gtk::style_context_add_provider_for_display(&display, &p, priority);
+            p
+        })
+        .collect();
+    for old in INSTALLED.replace(new) {
+        gtk::style_context_remove_provider_for_display(&display, &old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fonts_are_quoted_and_cannot_break_out() {
+        let css = |font: &str| {
+            let mut cfg = Config::default();
+            cfg.theme_sync.font = Some(font.into());
+            waybar_overrides(&BarTheme::default(), &cfg)
+        };
+        assert!(css("0xProto Nerd Font").contains("font-family: \"0xProto Nerd Font\";"));
+        assert_eq!(css("x\"; } * { color: red").matches('"').count(), 2);
     }
 }

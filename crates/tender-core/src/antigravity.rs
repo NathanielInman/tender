@@ -33,6 +33,14 @@ pub struct AntigravityStatus {
     pub scanned_files: usize,
 }
 
+impl AntigravityStatus {
+    pub fn is_low(&self, threshold_pct: u8) -> bool {
+        self.on_cooldown
+            || u64::from(self.remaining) * 100
+                < u64::from(self.estimated_cap) * u64::from(threshold_pct)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TranscriptScanner {
     cache: HashMap<PathBuf, (SystemTime, u64, Vec<ImageEvent>)>,
@@ -46,7 +54,8 @@ impl TranscriptScanner {
         window_hours: u64,
         estimated_cap: u32,
     ) -> AntigravityStatus {
-        let lookback = Duration::hours((window_hours.saturating_mul(2)).max(6) as i64);
+        // Windows are chained from the first image seen, so look back over several of them.
+        let lookback = Duration::hours((window_hours.saturating_mul(4)).max(48) as i64);
         let cutoff = now - lookback;
         let mut all_events = Vec::new();
         let mut scanned_files = 0usize;
@@ -125,70 +134,85 @@ fn extract_embedded_json_string(haystack: &str, key: &str) -> Option<String> {
     None
 }
 
-fn line_has_generate_image_call(line: &str, val: &Value) -> bool {
+/// How many `generate_image` calls a line makes, and whether it makes any other call.
+fn image_calls(line: &str, val: &Value) -> (usize, bool) {
     if val.get("type").and_then(|v| v.as_str()) != Some("PLANNER_RESPONSE") {
-        return false;
+        return (0, false);
     }
     if let Some(arr) = val.get("tool_calls").and_then(|v| v.as_array()) {
-        return arr
+        let n = arr
             .iter()
-            .any(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("generate_image"));
+            .filter(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("generate_image"))
+            .count();
+        return (n, n < arr.len());
     }
-    line.contains("\"generate_image\"")
+    (usize::from(line.contains("\"generate_image\"")), false)
 }
 
-pub fn parse_transcript_str(raw: &str) -> Vec<ImageEvent> {
-    let lines: Vec<(&str, Option<Value>)> = raw
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| (l, serde_json::from_str::<Value>(l).ok()))
-        .collect();
+fn quota_event(at: DateTime<Utc>, line: &str, val: &Value) -> Option<ImageEvent> {
+    let blob = val
+        .get("error")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("content").and_then(|v| v.as_str()))
+        .unwrap_or(line);
+    if !blob.contains("QUOTA_EXHAUSTED") {
+        return None;
+    }
+    let reset_at = extract_embedded_json_string(blob, "quotaResetTimeStamp")
+        .as_deref()
+        .and_then(parse_rfc3339_utc)?;
+    Some(ImageEvent::QuotaExhausted {
+        at,
+        reset_at,
+        model: extract_embedded_json_string(blob, "model")
+            .unwrap_or_else(|| "gemini-3.1-flash-image".to_string()),
+    })
+}
 
+/// A planner line makes one or more calls; their results follow it, one `GENERIC` line each,
+/// up to the next planner line. Only a result that is `DONE` used quota.
+pub fn parse_transcript_str(raw: &str) -> Vec<ImageEvent> {
     let mut events = Vec::new();
-    for (i, (line_str, maybe_val)) in lines.iter().enumerate() {
-        let Some(val) = maybe_val.as_ref() else {
+    // (when the calls were made, results still expected, other tools called alongside)
+    let mut open: Option<(DateTime<Utc>, usize, bool)> = None;
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if !line_has_generate_image_call(line_str, val) {
+        if val.get("type").and_then(|v| v.as_str()) == Some("PLANNER_RESPONSE") {
+            let (calls, mixed) = image_calls(line, &val);
+            open = val
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rfc3339_utc)
+                .filter(|_| calls > 0)
+                .map(|at| (at, calls, mixed));
             continue;
         }
-        let Some(at) = val
-            .get("created_at")
-            .and_then(|v| v.as_str())
-            .and_then(parse_rfc3339_utc)
-        else {
+        let Some((at, left, mixed)) = &mut open else {
             continue;
         };
-        let Some((next_str, maybe_next)) = lines.get(i + 1) else {
+        if *left == 0 {
             continue;
-        };
-        let Some(next_val) = maybe_next.as_ref() else {
-            continue;
-        };
-        let status = next_val
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if status == "ERROR" {
-            let err_blob = next_val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .or_else(|| next_val.get("content").and_then(|v| v.as_str()))
-                .unwrap_or(next_str);
-            if err_blob.contains("QUOTA_EXHAUSTED")
-                && let Some(ts_str) = extract_embedded_json_string(err_blob, "quotaResetTimeStamp")
-                && let Some(reset_at) = parse_rfc3339_utc(&ts_str)
-            {
-                let model = extract_embedded_json_string(err_blob, "model")
-                    .unwrap_or_else(|| "gemini-3.1-flash-image".to_string());
-                events.push(ImageEvent::QuotaExhausted {
-                    at,
-                    reset_at,
-                    model,
-                });
+        }
+        match val.get("status").and_then(|v| v.as_str()) {
+            Some("ERROR") => {
+                *left -= 1;
+                events.extend(quota_event(*at, line, &val));
             }
-        } else {
-            events.push(ImageEvent::Generated { at });
+            Some("DONE") => {
+                let image = !*mixed
+                    || val
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|c| c.contains("Generated image"));
+                if image {
+                    *left -= 1;
+                    events.push(ImageEvent::Generated { at: *at });
+                }
+            }
+            Some("INVALID") => *left -= 1,
+            _ => {}
         }
     }
     events
@@ -271,6 +295,16 @@ pub fn evaluate_window(
         };
     }
 
+    // A reset the API announced ends the window it falls in, whatever the chain of guesses says.
+    let mut resets: Vec<DateTime<Utc>> = events
+        .iter()
+        .filter_map(|e| match e {
+            ImageEvent::QuotaExhausted { reset_at, .. } => Some(*reset_at),
+            _ => None,
+        })
+        .collect();
+    resets.sort();
+
     let mut active_win: Option<(DateTime<Utc>, DateTime<Utc>, u32)> = None;
     for ts in generated_ts {
         match &mut active_win {
@@ -278,7 +312,12 @@ pub fn evaluate_window(
                 *count += 1;
             }
             _ => {
-                active_win = Some((ts, ts + window, 1));
+                let chained = ts + window;
+                let end = resets
+                    .iter()
+                    .find(|r| **r > ts)
+                    .map_or(chained, |r| chained.min(*r));
+                active_win = Some((ts, end, 1));
             }
         }
     }
@@ -379,5 +418,94 @@ mod tests {
         assert_eq!(rolled.used, 0);
         assert_eq!(rolled.remaining, 107);
         assert!(rolled.reset_at.is_none());
+    }
+
+    #[test]
+    fn every_parallel_call_counts_and_rejected_ones_do_not() {
+        let call = |n: usize| {
+            let calls = vec![r#"{"name":"generate_image","args":{}}"#; n].join(",");
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T02:55:51Z","tool_calls":[{calls}]}}"#
+            )
+        };
+        let result = |status: &str| {
+            format!(
+                r#"{{"type":"GENERIC","status":"{status}","content":"Generated image is saved at x"}}"#
+            )
+        };
+        let count = |lines: &[String]| parse_transcript_str(&lines.join("\n")).len();
+
+        assert_eq!(
+            count(&[call(3), result("DONE"), result("DONE"), result("DONE")]),
+            3
+        );
+        assert_eq!(count(&[call(1), result("INVALID")]), 0);
+        assert_eq!(count(&[call(1)]), 0, "still running");
+        // Later results belong to other calls.
+        assert_eq!(count(&[call(1), result("DONE"), result("DONE")]), 1);
+        assert_eq!(count(&[call(0), result("DONE")]), 0);
+        // With another tool called alongside, only image results count.
+        let mixed = r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-30T02:55:51Z","tool_calls":[{"name":"view"},{"name":"generate_image"}]}"#.to_string();
+        let other = r#"{"type":"GENERIC","status":"DONE","content":"file text"}"#.to_string();
+        assert_eq!(count(&[mixed, other, result("DONE")]), 1);
+    }
+
+    #[test]
+    fn an_announced_reset_ends_the_window() {
+        let t0 = parse_rfc3339_utc("2026-11-29T14:00:00Z").unwrap();
+        let reset = t0 + Duration::hours(4);
+        // The true window began an hour before the first image this scan can see.
+        let mut events: Vec<ImageEvent> = (0..100)
+            .map(|i| ImageEvent::Generated {
+                at: t0 + Duration::minutes(i),
+            })
+            .collect();
+        events.push(ImageEvent::QuotaExhausted {
+            at: t0 + Duration::hours(2),
+            reset_at: reset,
+            model: "m".into(),
+        });
+        for i in 1..8 {
+            events.push(ImageEvent::Generated {
+                at: reset + Duration::minutes(i),
+            });
+        }
+        let st = evaluate_window(&events, reset + Duration::minutes(20), 5, 107, 1);
+        assert_eq!((st.used, st.remaining), (7, 100));
+    }
+
+    #[test]
+    fn scanning_rereads_changed_transcripts_and_skips_old_ones() {
+        let dir = crate::testing::TempDir::new("scan");
+        let write = |session: &str, n: usize| {
+            let logs = dir.path().join(session).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let now = Utc::now().to_rfc3339();
+            let one = format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{now}\",\"tool_calls\":[{{\"name\":\"generate_image\"}}]}}\n{{\"type\":\"GENERIC\",\"status\":\"DONE\"}}\n"
+            );
+            let p = logs.join("transcript.jsonl");
+            std::fs::write(&p, one.repeat(n)).unwrap();
+            p
+        };
+        let mut scanner = TranscriptScanner::default();
+        let mut used = || {
+            scanner
+                .scan(&[dir.path().to_path_buf()], Utc::now(), 5, 107)
+                .used
+        };
+        write("a", 2);
+        assert_eq!(used(), 2);
+        assert_eq!(used(), 2);
+        write("a", 5);
+        assert_eq!(used(), 5);
+        let old = write("b", 9);
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(90 * 3600))
+            .unwrap();
+        assert_eq!(used(), 5);
     }
 }

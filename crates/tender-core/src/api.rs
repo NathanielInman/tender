@@ -1,29 +1,27 @@
-//! Paid Gemini API Prepay image wrapper (`POST /v1beta/interactions`).
+//! One paid image through the Gemini Interactions API (`POST /v1beta/interactions`).
 //! Reads ONLY `NANO_BANANA_API_KEY` (never `GEMINI_API_KEY`) and allows ONLY Nano Banana image models.
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use chrono::Utc;
-use image::GenericImageView;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
-use crate::antigravity::{AntigravityStatus, TranscriptScanner};
-use crate::batch::count_pending_batches;
-use crate::config::Config;
-use crate::ledger::{
-    ActiveGuard, LedgerEntry, State, append_ledger_entry, count_active_markers, load_ledger,
-    summarize_wallet,
-};
+use crate::Ctx;
+use crate::error::{Kind, coded};
+use crate::guard::{Purchase, reserve};
+use crate::http::{ApiClient, MAX_IMAGE_RESPONSE_BYTES, SendError};
+use crate::image_out::{check_out_path, read_ref, rescue, write_image};
+use crate::ledger::{LedgerEntry, State, append_ledger_entry};
 use crate::models::{
-    ImageModelSpec, UsageBreakdown, compute_cost_usd, resolve_model, validate_image_size,
+    ImageModelSpec, UsageBreakdown, cost_or_estimate, estimate_cost_usd, resolve_model,
+    validate_aspect_ratio, validate_image_size,
 };
-use crate::paths;
+use crate::paths::Paths;
+use crate::snapshot::{activity, load_wallet};
 
-const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const INTERACTIONS_PATH: &str = "/v1beta/interactions";
 const API_REVISION: &str = "2026-05-20";
 
 #[derive(Debug, Clone)]
@@ -36,6 +34,7 @@ pub struct GenRequest {
     pub image_size: String,
     pub tag: Option<String>,
     pub allow_paid: bool,
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,219 +48,94 @@ pub struct GenResult {
     pub image_output_tokens: u64,
     pub text_thought_tokens: u64,
     pub cost_usd: f64,
+    pub wallet_deposit_usd: f64,
     pub wallet_spent_usd: f64,
     pub wallet_remaining_usd: f64,
+    /// Bookkeeping that failed after the image was bought and saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(unix)]
-pub fn notify_board_refresh() {
+pub fn notify_board_refresh(paths: &Paths) {
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
-    if let Ok(mut sock) = UnixStream::connect(paths::board_socket()) {
+    if let Ok(mut sock) = UnixStream::connect(paths.board_socket()) {
+        let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(1)));
         let _ = writeln!(sock, "{{\"cmd\":\"refresh\"}}");
     }
 }
 
 #[cfg(not(unix))]
-pub fn notify_board_refresh() {}
+pub fn notify_board_refresh(_paths: &Paths) {}
 
-pub fn scan_antigravity_now(cfg: &Config) -> AntigravityStatus {
-    let brains = paths::discover_antigravity_brain_dirs(&cfg.antigravity_brain_dirs);
-    let mut scanner = TranscriptScanner::default();
-    scanner.scan(
-        &brains,
-        Utc::now(),
-        cfg.antigravity_window_hours,
-        cfg.antigravity_estimated_cap,
-    )
-}
-
-pub fn check_ultra_guard(agy: &AntigravityStatus, allow_paid: bool) -> Result<()> {
-    if !allow_paid && !agy.on_cooldown && agy.remaining > 0 {
-        bail!(
-            "Antigravity Ultra 5h quota still has ~{} / ~{} included generations available (not on cooldown). Use Antigravity's built-in image-generator subagent first until 429 reset, or pass --allow-paid to spend Gemini API Prepay intentionally (for example, from Claude Code).",
-            agy.remaining,
-            agy.estimated_cap
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn preflight_wallet_and_ultra(cfg: &Config, allow_paid: bool) -> Result<State> {
-    let state = State::load(&paths::state_file(), cfg)?;
-    if state.api_locked {
-        bail!("API is locked by tender (run `tender unlock` or middle-click the Waybar lamp)");
-    }
-    if state.exhausted_402_at.is_some() {
-        bail!(
-            "Gemini API Prepay balance exhausted (HTTP 402); add credits and run `tender topup <usd>` or `tender deposit <usd> --reset-spent`"
-        );
-    }
-
-    let agy = scan_antigravity_now(cfg);
-    check_ultra_guard(&agy, allow_paid)?;
-
-    let entries = load_ledger(&paths::ledger_file())?;
-    let active =
-        count_active_markers(&paths::active_dir()) + count_pending_batches(&paths::batches_dir());
-    let wallet = summarize_wallet(&state, &entries, cfg, Utc::now(), active);
-    if wallet.spent_usd >= state.deposit_usd {
-        bail!(
-            "local Prepay deposit cap (${:.2} / ${:.2}) reached; run `tender topup <usd>` or `tender deposit <usd> --reset-spent`",
-            wallet.spent_usd,
-            state.deposit_usd
-        );
-    }
-
-    Ok(state)
-}
-
-pub fn preflight_check(req: &GenRequest, cfg: &Config) -> Result<(&'static ImageModelSpec, State)> {
+/// Everything that can be wrong with a request and checked for free.
+pub fn validate(req: &GenRequest) -> Result<(&'static ImageModelSpec, f64)> {
     let spec = resolve_model(&req.model)?;
     validate_image_size(spec, &req.image_size)?;
-    let state = preflight_wallet_and_ultra(cfg, req.allow_paid)?;
-    Ok((spec, state))
+    validate_aspect_ratio(&req.aspect_ratio)?;
+    check_out_path(&req.out_path, req.overwrite)?;
+    for r in &req.refs {
+        read_ref(r)?;
+    }
+    let est = estimate_cost_usd(spec, "standard", &req.image_size, req.refs.len());
+    Ok((spec, est))
 }
 
-pub(crate) fn detect_mime(path: &Path, raw: &[u8]) -> Result<&'static str> {
-    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok("image/png");
-    }
-    if raw.starts_with(b"\xff\xd8\xff") {
-        return Ok("image/jpeg");
-    }
-    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
-        return Ok("image/webp");
-    }
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Ok("image/png"),
-        Some("jpg") | Some("jpeg") => Ok("image/jpeg"),
-        Some("webp") => Ok("image/webp"),
-        _ => bail!("unsupported reference image format: {}", path.display()),
+pub fn purchase(req: &GenRequest, est: f64) -> Purchase {
+    Purchase {
+        est_usd: est,
+        max_item_usd: est,
+        allow_paid: req.allow_paid,
     }
 }
 
-fn extract_last_image_b64(body: &serde_json::Value) -> Result<&str> {
-    let steps = body
-        .get("steps")
+fn steps(body: &Value) -> impl Iterator<Item = &Value> {
+    body.get("steps")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("missing `steps` array in Gemini Interactions response"))?;
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("content").and_then(|v| v.as_array()))
+        .flatten()
+}
 
-    let mut last_data: Option<&str> = None;
-    for step in steps {
-        let Some(contents) = step.get("content").and_then(|v| v.as_array()) else {
-            continue;
+fn extract_last_image(body: &Value) -> Result<Vec<u8>> {
+    let data = steps(body)
+        .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("image"))
+        .filter_map(|i| i.get("data").and_then(|v| v.as_str()))
+        .filter(|d| !d.is_empty())
+        .last();
+    let Some(b64) = data else {
+        let said: Vec<&str> = steps(body)
+            .filter_map(|i| i.get("text").and_then(|v| v.as_str()))
+            .collect();
+        let why = if said.is_empty() {
+            body.get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| format!("status {s}"))
+                .unwrap_or_else(|| "no reason given".into())
+        } else {
+            said.join(" ")
         };
-        for item in contents {
-            if item.get("type").and_then(|v| v.as_str()) == Some("image")
-                && let Some(data) = item.get("data").and_then(|v| v.as_str())
-                && !data.is_empty()
-            {
-                last_data = Some(data);
-            }
-        }
-    }
-
-    last_data.ok_or_else(|| anyhow!("Gemini response contained no image output blocks"))
-}
-
-pub(crate) fn require_api_key() -> Result<String> {
-    let api_key = std::env::var("NANO_BANANA_API_KEY").map_err(|_| {
-        anyhow!("NANO_BANANA_API_KEY is not set; run via `tender` (auto-wraps with `broker`)")
-    })?;
-    let trimmed = api_key.trim().to_string();
-    if trimmed.is_empty() {
-        bail!("NANO_BANANA_API_KEY is empty");
-    }
-    Ok(trimmed)
-}
-
-// ureq v3 defaults read_to_string() to a 10 MiB limit; raise limits explicitly by endpoint type.
-pub(crate) const MAX_CONTROL_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-pub(crate) const MAX_IMAGE_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const MAX_BATCH_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
-
-pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    let agent_cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .http_status_as_error(false)
-        .build();
-    agent_cfg.into()
-}
-
-pub(crate) fn read_body_string(body: &mut ureq::Body, max_bytes: u64) -> Result<String> {
-    body.with_config()
-        .limit(max_bytes)
-        .read_to_string()
-        .with_context(|| format!("reading HTTP response body (limit {max_bytes} bytes)"))
-}
-
-pub(crate) fn write_decoded_image(
-    img_bytes: &[u8],
-    out_path: &Path,
-) -> Result<((u32, u32), usize)> {
-    let decoded = image::load_from_memory(img_bytes).context("decoding returned image bytes")?;
-    let dims = decoded.dimensions();
-
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let ext = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let final_bytes = if ext == "png" {
-        decoded
-            .save_with_format(out_path, image::ImageFormat::Png)
-            .with_context(|| format!("writing PNG {}", out_path.display()))?;
-        std::fs::metadata(out_path)
-            .map(|m| m.len() as usize)
-            .unwrap_or(img_bytes.len())
-    } else if ext == "webp" {
-        decoded
-            .save_with_format(out_path, image::ImageFormat::WebP)
-            .with_context(|| format!("writing WebP {}", out_path.display()))?;
-        std::fs::metadata(out_path)
-            .map(|m| m.len() as usize)
-            .unwrap_or(img_bytes.len())
-    } else {
-        std::fs::write(out_path, img_bytes)
-            .with_context(|| format!("writing {}", out_path.display()))?;
-        img_bytes.len()
+        bail!("the model returned no image: {why}");
     };
-
-    Ok((dims, final_bytes))
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("decoding base64 image")
 }
 
-pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
-    let (spec, mut state) = preflight_check(req, cfg)?;
-    let api_key = require_api_key()?;
-
-    let mut inputs = vec![json!({
-        "type": "text",
-        "text": req.prompt,
-    })];
-    for rpath in &req.refs {
-        let raw = std::fs::read(rpath)
-            .with_context(|| format!("reading reference image {}", rpath.display()))?;
-        let mime = detect_mime(rpath, &raw)?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+pub fn generate(ctx: &Ctx, client: &ApiClient, req: &GenRequest) -> Result<GenResult> {
+    let (spec, est) = validate(req)?;
+    let mut inputs = vec![json!({ "type": "text", "text": req.prompt })];
+    for r in &req.refs {
+        let (raw, mime) = read_ref(r)?;
         inputs.push(json!({
             "type": "image",
             "mime_type": mime,
-            "data": encoded,
+            "data": base64::engine::general_purpose::STANDARD.encode(&raw),
         }));
     }
-
-    let payload = json!({
+    let payload = serde_json::to_string(&json!({
         "model": spec.id,
         "input": inputs,
         "response_format": {
@@ -270,65 +144,117 @@ pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
             "aspect_ratio": req.aspect_ratio,
             "image_size": req.image_size,
         }
-    });
-
-    let _guard = ActiveGuard::acquire(&paths::active_dir())?;
-    notify_board_refresh();
-
-    let agent = http_agent(180);
-
-    let body_json = serde_json::to_string(&payload).context("serializing request JSON")?;
-    let mut resp = agent
-        .post(INTERACTIONS_URL)
-        .header("x-goog-api-key", &api_key)
-        .header("Content-Type", "application/json")
-        .header("Api-Revision", API_REVISION)
-        .send(body_json)
-        .context("sending request to Gemini Interactions API")?;
-
-    let status = resp.status().as_u16();
-    let raw_body = read_body_string(resp.body_mut(), MAX_IMAGE_RESPONSE_BYTES)?;
-    let now = Utc::now();
-
-    if status != 200 {
-        let err_summary = format!("HTTP {status}: {raw_body}");
-        if status == 402 {
-            state.exhausted_402_at = Some(now);
-        }
-        state.last_error = Some(err_summary.clone());
-        let _ = state.save_atomic(&paths::state_file());
-        let _ = append_ledger_entry(
-            &paths::ledger_file(),
-            &LedgerEntry {
-                ts: now,
-                model: spec.id.to_string(),
-                service_tier: "standard".to_string(),
-                aspect_ratio: req.aspect_ratio.clone(),
-                image_size: req.image_size.clone(),
-                input_tokens: 0,
-                image_output_tokens: 0,
-                text_thought_tokens: 0,
-                cost_usd: 0.0,
-                tag: req.tag.clone(),
-                out_path: Some(req.out_path.display().to_string()),
-                http_status: status,
-                error: Some(raw_body.chars().take(400).collect()),
-            },
-        );
-        drop(_guard);
-        notify_board_refresh();
-        bail!("{err_summary}");
+    }))
+    .context("serializing request JSON")?;
+    if let Some(parent) = req.out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw_body).context("parsing Gemini Interactions JSON")?;
-    let b64 = extract_last_image_b64(&parsed)?;
-    let img_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .context("decoding base64 image")?;
+    let started = Utc::now();
+    let guard = reserve(ctx, &purchase(req, est))?;
+    notify_board_refresh(&ctx.paths);
+    let sent = client.post_json(
+        INTERACTIONS_PATH,
+        &[("Api-Revision", API_REVISION)],
+        &payload,
+        MAX_IMAGE_RESPONSE_BYTES,
+    );
+    let now = Utc::now();
+    let row = LedgerEntry {
+        aspect_ratio: req.aspect_ratio.clone(),
+        image_size: req.image_size.clone(),
+        tag: req.tag.clone(),
+        out_path: Some(req.out_path.display().to_string()),
+        ..LedgerEntry::new(now, spec.id, "standard")
+    };
+    let finish = |row: &LedgerEntry, last_error: Option<String>| -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Err(e) = append_ledger_entry(&ctx.paths.ledger_file(), row) {
+            warnings.push(format!(
+                "${:.4} was spent but could not be logged: {e:#}",
+                row.cost_usd
+            ));
+        }
+        let saved = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
+            if row.http_status == 402 {
+                s.exhausted_402_at = Some(now);
+            } else if row.http_status == 200 {
+                s.last_api_call_at = Some(now);
+                // A 402 seen after this call started is newer than what it proves.
+                s.exhausted_402_at = s.exhausted_402_at.filter(|at| *at > started);
+            }
+            s.last_error = last_error;
+        });
+        if let Err(e) = saved {
+            warnings.push(format!("state was not updated: {e:#}"));
+        }
+        warnings
+    };
+    let join = |msg: String, warnings: Vec<String>| {
+        std::iter::once(msg)
+            .chain(warnings)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
 
-    let (dims, final_bytes) = write_decoded_image(&img_bytes, &req.out_path)?;
+    let reply = match sent {
+        Ok(r) => r,
+        Err(SendError::NotSent(msg)) => {
+            drop(guard);
+            notify_board_refresh(&ctx.paths);
+            bail!("{msg} (nothing was sent)");
+        }
+        Err(SendError::Unknown { status, msg }) => {
+            let row = LedgerEntry {
+                cost_usd: if status.is_none_or(|s| s == 200) {
+                    est
+                } else {
+                    0.0
+                },
+                estimated: true,
+                http_status: status.unwrap_or(0),
+                error: Some(msg.clone()),
+                ..row
+            };
+            let w = finish(&row, Some(msg.clone()));
+            drop(guard);
+            notify_board_refresh(&ctx.paths);
+            return Err(coded(
+                Kind::Unknown,
+                join(
+                    format!(
+                        "{msg}. It may have been billed, so ~${:.3} was logged. Do not retry blindly.",
+                        row.cost_usd
+                    ),
+                    w,
+                ),
+            ));
+        }
+    };
 
+    if reply.status != 200 {
+        let detail = client.scrub(reply.body.trim());
+        let row = LedgerEntry {
+            http_status: reply.status,
+            error: Some(detail.chars().take(400).collect()),
+            ..row
+        };
+        let err = client.status_error("image generation", &reply);
+        let w = finish(&row, Some(format!("HTTP {}: {detail}", reply.status)));
+        drop(guard);
+        notify_board_refresh(&ctx.paths);
+        return Err(if w.is_empty() {
+            err
+        } else {
+            anyhow!(join(format!("{err:#}"), w))
+        });
+    }
+
+    // From here it is paid for: log the cost before anything else can fail.
+    let parsed: Value = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
     let service_tier = parsed
         .get("service_tier")
         .and_then(|v| v.as_str())
@@ -338,93 +264,97 @@ pub fn generate(req: &GenRequest, cfg: &Config) -> Result<GenResult> {
         .get("usage")
         .map(UsageBreakdown::from_interactions_usage)
         .unwrap_or_default();
-    let cost_usd = compute_cost_usd(spec, &service_tier, &usage);
-
-    let entry = LedgerEntry {
-        ts: now,
-        model: spec.id.to_string(),
+    let (cost_usd, estimated) = cost_or_estimate(spec, &service_tier, &usage, est);
+    let image = if parsed.is_null() {
+        Err(anyhow!("the API answered with something that is not JSON"))
+    } else {
+        extract_last_image(&parsed)
+    };
+    let problem = image
+        .as_ref()
+        .err()
+        .map(|e| client.scrub(&format!("{e:#}")));
+    let row = LedgerEntry {
         service_tier: service_tier.clone(),
-        aspect_ratio: req.aspect_ratio.clone(),
-        image_size: req.image_size.clone(),
         input_tokens: usage.input_tokens,
         image_output_tokens: usage.image_output_tokens,
         text_thought_tokens: usage.text_thought_tokens,
         cost_usd,
-        tag: req.tag.clone(),
-        out_path: Some(req.out_path.display().to_string()),
-        http_status: 200,
-        error: None,
+        estimated,
+        error: problem.clone(),
+        ..row
     };
-    append_ledger_entry(&paths::ledger_file(), &entry)?;
+    let over = (cost_usd > ctx.cfg.max_single_call_usd)
+        .then(|| format!("single call cost ${cost_usd:.3} exceeded max_single_call_usd"));
+    let mut warnings = finish(&row, problem.clone().or(over));
+    drop(guard);
+    notify_board_refresh(&ctx.paths);
 
-    state.last_api_call_at = Some(now);
-    state.exhausted_402_at = None;
-    state.last_error = if cost_usd > cfg.max_single_call_usd {
-        Some(format!(
-            "single call cost ${cost_usd:.3} exceeded max_single_call_usd"
-        ))
-    } else {
-        None
+    let raw = match image {
+        Ok(raw) => raw,
+        Err(_) => {
+            let kept = if parsed.is_null() {
+                rescue(
+                    &ctx.paths.recovered_dir(),
+                    &req.out_path,
+                    reply.body.as_bytes(),
+                )
+                .map(|p| format!(" (response kept at {})", p.display()))
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return Err(coded(
+                Kind::Partial,
+                join(
+                    format!(
+                        "{}{kept}. It cost ${cost_usd:.4}; change the prompt before trying again.",
+                        problem.unwrap_or_default()
+                    ),
+                    warnings,
+                ),
+            ));
+        }
     };
-    state.save_atomic(&paths::state_file())?;
+    let written = match write_image(&raw, &req.out_path, req.overwrite) {
+        Ok(w) => w,
+        Err(e) => {
+            let kept = match rescue(&ctx.paths.recovered_dir(), &req.out_path, &raw) {
+                Ok(p) => format!(
+                    "The paid image is at {}: use it instead of retrying.",
+                    p.display()
+                ),
+                Err(e2) => format!("It could not be kept either: {e2:#}."),
+            };
+            return Err(coded(
+                Kind::Partial,
+                join(format!("{e:#}. It cost ${cost_usd:.4}. {kept}"), warnings),
+            ));
+        }
+    };
 
-    let all_entries = load_ledger(&paths::ledger_file())?;
-    drop(_guard);
-    let wallet = summarize_wallet(&state, &all_entries, cfg, Utc::now(), 0);
-    notify_board_refresh();
-
+    let wallet = State::load(&ctx.paths.state_file(), &ctx.cfg)
+        .and_then(|s| load_wallet(ctx, &s, activity(&ctx.paths, now), now));
+    let (deposit, spent, remaining) = match wallet {
+        Ok((w, _)) => (w.deposit_usd, w.spent_usd, w.remaining_usd),
+        Err(e) => {
+            warnings.push(format!("wallet total unavailable: {e:#}"));
+            (0.0, 0.0, 0.0)
+        }
+    };
     Ok(GenResult {
-        out_path: req.out_path.clone(),
+        out_path: written.path,
         model: spec.id.to_string(),
         service_tier,
-        dimensions: dims,
-        bytes: final_bytes,
+        dimensions: written.dimensions,
+        bytes: written.bytes,
         input_tokens: usage.input_tokens,
         image_output_tokens: usage.image_output_tokens,
         text_thought_tokens: usage.text_thought_tokens,
         cost_usd,
-        wallet_spent_usd: wallet.spent_usd,
-        wallet_remaining_usd: wallet.remaining_usd,
+        wallet_deposit_usd: deposit,
+        wallet_spent_usd: spent,
+        wallet_remaining_usd: remaining,
+        warnings,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn agy_with(remaining: u32, on_cooldown: bool) -> AntigravityStatus {
-        AntigravityStatus {
-            used: 107u32.saturating_sub(remaining),
-            estimated_cap: 107,
-            remaining,
-            window_start: None,
-            reset_at: None,
-            on_cooldown,
-            cooldown_model: None,
-            last_429_at: None,
-            scanned_files: 1,
-        }
-    }
-
-    #[test]
-    fn ultra_guard_enforces_cooldown_unless_allow_paid() {
-        let has_ultra = agy_with(80, false);
-        assert!(check_ultra_guard(&has_ultra, false).is_err());
-        assert!(check_ultra_guard(&has_ultra, true).is_ok());
-
-        let on_cd = agy_with(0, true);
-        assert!(check_ultra_guard(&on_cd, false).is_ok());
-        assert!(check_ultra_guard(&on_cd, true).is_ok());
-    }
-
-    #[test]
-    fn read_body_string_exceeds_default_10mib_and_errors_over_limit() {
-        let mut big_body = ureq::Body::builder().data(vec![b'a'; 11 * 1024 * 1024]);
-        let s = read_body_string(&mut big_body, MAX_IMAGE_RESPONSE_BYTES)
-            .expect("11 MiB body should succeed within 64 MiB limit");
-        assert_eq!(s.len(), 11 * 1024 * 1024);
-
-        let mut too_big = ureq::Body::builder().data(vec![b'b'; 1024]);
-        assert!(read_body_string(&mut too_big, 512).is_err());
-    }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key)
@@ -37,44 +37,86 @@ pub fn runtime_home() -> PathBuf {
     env_path("XDG_RUNTIME_DIR").unwrap_or_else(env::temp_dir)
 }
 
-pub fn config_dir() -> PathBuf {
-    env_path("TENDER_CONFIG_DIR").unwrap_or_else(|| config_home().join("tender"))
+/// Where one tender installation keeps its files. Built from the environment once, then passed
+/// down, so tests never have to change process-wide variables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    /// Scan only this Antigravity `brain/` root (`TENDER_ANTIGRAVITY_BRAIN_DIR`).
+    pub brain_override: Option<PathBuf>,
 }
 
-pub fn state_dir() -> PathBuf {
-    env_path("TENDER_STATE_DIR").unwrap_or_else(|| state_home().join("tender"))
-}
+impl Paths {
+    pub fn from_env() -> Self {
+        Self {
+            config_dir: env_path("TENDER_CONFIG_DIR")
+                .unwrap_or_else(|| config_home().join("tender")),
+            state_dir: env_path("TENDER_STATE_DIR").unwrap_or_else(|| state_home().join("tender")),
+            runtime_dir: env_path("TENDER_RUNTIME_DIR")
+                .unwrap_or_else(|| runtime_home().join("tender")),
+            brain_override: env_path("TENDER_ANTIGRAVITY_BRAIN_DIR"),
+        }
+    }
 
-pub fn runtime_dir() -> PathBuf {
-    env_path("TENDER_RUNTIME_DIR").unwrap_or_else(|| runtime_home().join("tender"))
-}
+    /// All of it under one directory, for tests.
+    pub fn rooted(dir: &Path) -> Self {
+        Self {
+            config_dir: dir.join("config"),
+            state_dir: dir.join("state"),
+            runtime_dir: dir.join("runtime"),
+            brain_override: Some(dir.join("brain")),
+        }
+    }
 
-pub fn config_file() -> PathBuf {
-    config_dir().join("config.toml")
-}
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
 
-pub fn style_file() -> PathBuf {
-    config_dir().join("style.css")
-}
+    pub fn style_file(&self) -> PathBuf {
+        self.config_dir.join("style.css")
+    }
 
-pub fn state_file() -> PathBuf {
-    state_dir().join("state.json")
-}
+    pub fn state_file(&self) -> PathBuf {
+        self.state_dir.join("state.json")
+    }
 
-pub fn ledger_file() -> PathBuf {
-    state_dir().join("ledger.jsonl")
-}
+    pub fn ledger_file(&self) -> PathBuf {
+        self.state_dir.join("ledger.jsonl")
+    }
 
-pub fn board_socket() -> PathBuf {
-    runtime_dir().join("board.sock")
-}
+    pub fn batches_dir(&self) -> PathBuf {
+        self.state_dir.join("batches")
+    }
 
-pub fn active_dir() -> PathBuf {
-    runtime_dir().join("active")
-}
+    /// Paid images that could not be written where they were asked for.
+    pub fn recovered_dir(&self) -> PathBuf {
+        self.state_dir.join("recovered")
+    }
 
-pub fn batches_dir() -> PathBuf {
-    state_dir().join("batches")
+    pub fn board_socket(&self) -> PathBuf {
+        self.runtime_dir.join("board.sock")
+    }
+
+    pub fn board_lock(&self) -> PathBuf {
+        self.runtime_dir.join("board.lock")
+    }
+
+    pub fn board_log(&self) -> PathBuf {
+        self.runtime_dir.join("board.log")
+    }
+
+    pub fn active_dir(&self) -> PathBuf {
+        self.runtime_dir.join("active")
+    }
+
+    pub fn brain_dirs(&self, extra: &[String]) -> Vec<PathBuf> {
+        match &self.brain_override {
+            Some(p) => vec![p.clone()],
+            None => discover_antigravity_brain_dirs(extra),
+        }
+    }
 }
 
 pub fn waybar_dir() -> PathBuf {
@@ -82,12 +124,7 @@ pub fn waybar_dir() -> PathBuf {
 }
 
 /// Discover Antigravity `brain/` roots where agent `transcript.jsonl` logs live.
-/// When `TENDER_ANTIGRAVITY_BRAIN_DIR` is set, only that path is returned (for isolated tests).
-pub fn discover_antigravity_brain_dirs(extra: &[String]) -> Vec<PathBuf> {
-    if let Some(p) = env_path("TENDER_ANTIGRAVITY_BRAIN_DIR") {
-        return vec![p];
-    }
-
+fn discover_antigravity_brain_dirs(extra: &[String]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     let mut push_unique = |p: PathBuf| {

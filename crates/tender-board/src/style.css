@@ -50,6 +50,7 @@ window.tender {
     color: @td_orange;
 }
 
+.lamp.error,
 .lamp.api-critical {
     color: @td_bad;
 }
@@ -97,6 +98,7 @@ window.tender {
     color: @td_orange;
 }
 
+.chip.error,
 .chip.api-critical {
     background-color: alpha(@td_bad, 0.22);
     color: @td_bad;
@@ -134,6 +136,15 @@ window.tender {
 .notice.bad {
     background-color: alpha(@td_bad, 0.18);
     color: @td_bad;
+}
+
+.tabs button,
+button.action,
+progressbar trough,
+progressbar progress {
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
 }
 
 .tabs button {
@@ -201,12 +212,14 @@ progressbar {
 }
 
 progressbar trough {
+    border: none;
     min-height: 8px;
     border-radius: 4px;
     background-color: alpha(#4c566a, 0.42);
 }
 
 progressbar progress {
+    border: none;
     min-height: 8px;
     border-radius: 4px;
     background-color: @td_accent;

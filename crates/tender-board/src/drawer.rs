@@ -1,7 +1,7 @@
 //! GTK4 Layer-Shell drawer UI for `tender`: Overview and Ledger.
 
 use crate::anim::{Motion, Spring};
-use crate::linux::{find_monitor, load_config};
+use crate::linux::find_monitor;
 use crate::stage::Stage;
 use async_channel::Sender;
 use bar_anchor::Anchor;
@@ -14,17 +14,18 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
-use tender_core::antigravity::{AntigravityStatus, TranscriptScanner};
+use tender_core::Ctx;
+use tender_core::antigravity::TranscriptScanner;
 use tender_core::config::Config;
-use tender_core::lamp::{Lamp, SPARK, format_duration_hm, format_local_hhmm};
-use tender_core::ledger::{
-    State, WalletSummary, count_active_markers, load_ledger, summarize_wallet,
-};
+use tender_core::lamp::{Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm};
+use tender_core::ledger::WalletSummary;
 use tender_core::models::resolve_model;
-use tender_core::paths;
+use tender_core::paths::Paths;
+use tender_core::snapshot::Snapshot;
 
 const DRAWER_MAX_HEIGHT: f64 = 0.80;
 const DRAWER_GAP: f64 = 8.0;
+const LEDGER_ROWS: usize = 12;
 
 pub enum Msg {
     OtherDrawerOpened,
@@ -60,7 +61,10 @@ pub struct Drawer {
     stage: Stage,
     spring: Spring,
     visible: Cell<bool>,
+    paths: Paths,
     cfg: RefCell<Config>,
+    /// What is on screen, so a refresh that changes nothing leaves the widgets alone.
+    shown: RefCell<Option<String>>,
     scanner: RefCell<TranscriptScanner>,
     tab: Cell<Tab>,
     tabs: Vec<(Tab, gtk::Button)>,
@@ -69,6 +73,8 @@ pub struct Drawer {
     chip: gtk::Label,
     notice: gtk::Label,
     content: gtk::Box,
+    actions: gtk::Box,
+    lock_button: gtk::Button,
     notice_timer: RefCell<Option<glib::SourceId>>,
     shooting: Cell<bool>,
 }
@@ -126,7 +132,8 @@ fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>) {
 
 impl Drawer {
     pub fn new(app: &gtk::Application, tx: Sender<Msg>, layer: bool) -> Rc<Self> {
-        let cfg = load_config();
+        let paths = Paths::from_env();
+        let cfg = Config::load(&paths.config_file()).unwrap_or_default();
         let window = gtk::ApplicationWindow::new(app);
         window.add_css_class("tender");
         window.set_decorated(false);
@@ -178,7 +185,14 @@ impl Drawer {
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_propagate_natural_height(true);
-        scroll.set_child(Some(&content));
+        // The buttons live outside what a refresh rebuilds, so a press held across one still lands.
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_homogeneous(true);
+        let lock_button = gtk::Button::with_label("Lock API");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        body.append(&content);
+        body.append(&actions);
+        scroll.set_child(Some(&body));
 
         let foot = label(
             "1-2 tabs · l lock API · b billing · r refresh · Esc",
@@ -206,7 +220,9 @@ impl Drawer {
             stage,
             spring,
             visible: Cell::new(false),
+            paths,
             cfg: RefCell::new(cfg),
+            shown: RefCell::new(None),
             scanner: RefCell::new(TranscriptScanner::default()),
             tab: Cell::new(Tab::Overview),
             tabs,
@@ -215,6 +231,8 @@ impl Drawer {
             chip,
             notice,
             content,
+            actions,
+            lock_button,
             notice_timer: RefCell::new(None),
             shooting: Cell::new(false),
         });
@@ -257,6 +275,18 @@ impl Drawer {
             });
         }
 
+        self.add_action(&self.lock_button, |d| d.send_cli(["lock-toggle"]));
+        for (text, act) in [
+            (
+                "+$25",
+                (|d: &Rc<Self>| d.send_cli(["topup", "25"])) as fn(&Rc<Self>),
+            ),
+            ("Billing", |d| d.send_cli(["open-billing"])),
+            ("Refresh", |d| d.reload()),
+        ] {
+            self.add_action(&gtk::Button::with_label(text), act);
+        }
+
         let keys = gtk::EventControllerKey::new();
         let w = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, _| {
@@ -268,6 +298,18 @@ impl Drawer {
         self.window.add_controller(keys);
     }
 
+    fn add_action(self: &Rc<Self>, button: &gtk::Button, act: fn(&Rc<Self>)) {
+        button.add_css_class("action");
+        button.set_focus_on_click(false);
+        let w = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            if let Some(d) = w.upgrade() {
+                act(&d);
+            }
+        });
+        self.actions.append(button);
+    }
+
     fn on_key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
         match key {
             gdk::Key::Escape => self.hide(),
@@ -275,7 +317,7 @@ impl Drawer {
             gdk::Key::_2 => self.set_tab(Tab::Ledger),
             gdk::Key::l => self.send_cli(["lock-toggle"]),
             gdk::Key::b => self.send_cli(["open-billing"]),
-            gdk::Key::r => self.render(),
+            gdk::Key::r => self.reload(),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -309,7 +351,6 @@ impl Drawer {
                 _ => self.open(anchor),
             },
             Msg::Refresh => {
-                *self.cfg.borrow_mut() = load_config();
                 if self.visible.get() {
                     self.render();
                 }
@@ -320,19 +361,18 @@ impl Drawer {
                 }
             }
             Msg::Restyle => {
-                let cfg = load_config();
-                crate::theme::apply(&cfg);
-                *self.cfg.borrow_mut() = cfg;
+                let cfg = Config::load(&self.paths.config_file()).unwrap_or_default();
+                crate::theme::apply(&cfg, &self.paths);
                 if self.visible.get() {
-                    self.render();
+                    self.reload();
                 }
             }
             Msg::Notice(text, is_bad) => self.show_notice(&text, is_bad),
         }
     }
 
-    fn show_notice(&self, text: &str, is_bad: bool) {
-        if let Some(src) = self.notice_timer.borrow_mut().take() {
+    fn show_notice(self: &Rc<Self>, text: &str, is_bad: bool) {
+        if let Some(src) = self.notice_timer.take() {
             src.remove();
         }
         self.notice.set_text(text);
@@ -342,11 +382,15 @@ impl Drawer {
             self.notice.remove_css_class("bad");
         }
         self.notice.set_visible(!text.is_empty());
-        let n = self.notice.clone();
+        let w = Rc::downgrade(self);
         let id = glib::timeout_add_local_once(Duration::from_secs(4), move || {
-            n.set_visible(false);
+            if let Some(d) = w.upgrade() {
+                // The source is gone once this returns; removing it later would panic.
+                d.notice_timer.take();
+                d.notice.set_visible(false);
+            }
         });
-        *self.notice_timer.borrow_mut() = Some(id);
+        self.notice_timer.replace(Some(id));
     }
 
     fn open(self: &Rc<Self>, anchor: Option<Anchor>) {
@@ -405,34 +449,14 @@ impl Drawer {
         }
     }
 
-    fn update_header(&self, agy: &AntigravityStatus, wallet: &WalletSummary, cfg: &Config) {
-        let now = Utc::now();
-        let lamp = Lamp::build(agy, wallet, cfg, now);
-        for cls in [
-            "idle",
-            "ok",
-            "low",
-            "cooldown",
-            "locked",
-            "api-active",
-            "api-critical",
-        ] {
-            self.lamp.remove_css_class(cls);
-            self.chip.remove_css_class(cls);
+    fn update_header(&self, class: &str, chip: &str, cfg: &Config) {
+        for level in Level::ALL {
+            self.lamp.remove_css_class(level.class());
+            self.chip.remove_css_class(level.class());
         }
-        self.lamp.add_css_class(&lamp.class);
-        self.chip.add_css_class(&lamp.class);
-
-        let chip_txt = match lamp.class.as_str() {
-            "api-critical" => "API CAP WARNING",
-            "api-active" => "PAID API ACTIVE",
-            "locked" => "API LOCKED",
-            "cooldown" => "ON RESET",
-            "low" => "LOW QUOTA",
-            "ok" => "INCLUDED 5H",
-            _ => "IDLE",
-        };
-        self.chip.set_text(chip_txt);
+        self.lamp.add_css_class(class);
+        self.chip.add_css_class(class);
+        self.chip.set_text(chip);
         self.sub.set_text(&format!(
             "NB2 included + {} Prepay",
             resolve_model(&cfg.default_model)
@@ -441,24 +465,33 @@ impl Drawer {
         ));
     }
 
-    pub fn render(self: &Rc<Self>) {
-        let cfg = self.cfg.borrow().clone();
-        let now = Utc::now();
-        let brains = paths::discover_antigravity_brain_dirs(&cfg.antigravity_brain_dirs);
-        let agy = self.scanner.borrow_mut().scan(
-            &brains,
-            now,
-            cfg.antigravity_window_hours,
-            cfg.antigravity_estimated_cap,
-        );
-        let state = State::load(&paths::state_file(), &cfg).unwrap_or_default();
-        let entries = load_ledger(&paths::ledger_file()).unwrap_or_default();
-        let active = count_active_markers(&paths::active_dir())
-            + tender_core::batch::count_pending_batches(&paths::batches_dir());
-        let wallet = summarize_wallet(&state, &entries, &cfg, now, active);
+    /// Rebuild even if nothing changed.
+    fn reload(self: &Rc<Self>) {
+        self.shown.take();
+        self.render();
+    }
 
-        self.update_header(&agy, &wallet, &cfg);
+    pub fn render(self: &Rc<Self>) {
+        let now = Utc::now();
+        let loaded = Ctx::from_env().and_then(|ctx| {
+            let snap = Snapshot::load(&ctx, &mut self.scanner.borrow_mut(), now)?;
+            Ok((ctx, snap))
+        });
         let cur_tab = self.tab.get();
+        // Everything drawn comes from these, and times are drawn to the minute.
+        let view = match &loaded {
+            Ok((ctx, snap)) => format!(
+                "{cur_tab:?} {} {:?} {snap:?}",
+                now.timestamp() / 60,
+                ctx.cfg
+            ),
+            Err(e) => format!("{cur_tab:?} {e:#}"),
+        };
+        if self.shown.borrow().as_ref() == Some(&view) {
+            return;
+        }
+        self.shown.replace(Some(view));
+
         for (t, b) in &self.tabs {
             if *t == cur_tab {
                 b.add_css_class("active");
@@ -466,45 +499,102 @@ impl Drawer {
                 b.remove_css_class("active");
             }
         }
-
+        self.actions.set_visible(cur_tab == Tab::Overview);
         self.clear_content();
-        match cur_tab {
-            Tab::Overview => self.render_overview(&agy, &wallet, &cfg, now),
-            Tab::Ledger => self.render_ledger(&wallet),
+        match loaded {
+            Ok((ctx, snap)) => {
+                self.render_snapshot(&ctx.cfg, &snap, now);
+                self.cfg.replace(ctx.cfg);
+            }
+            Err(e) => {
+                self.update_header(Level::Error.class(), "CAN'T READ STATE", &self.cfg.borrow());
+                self.content.append(&wrapped(
+                    &format!(
+                        "{e:#}. Paid calls are refused until this is fixed. Run `tender doctor`."
+                    ),
+                    &["banner", "red"],
+                ));
+            }
         }
     }
 
-    fn render_overview(
-        self: &Rc<Self>,
-        agy: &AntigravityStatus,
-        wallet: &WalletSummary,
-        cfg: &Config,
-        now: chrono::DateTime<Utc>,
-    ) {
-        if wallet.exhausted_402 || wallet.saturation_pct >= cfg.api_warn_pct as f64 {
-            let msg = if wallet.exhausted_402 {
-                "Gemini API Prepay balance hit $0 (HTTP 402). Add credits in AI Studio, then click +$25 or run `tender topup`."
-                    .to_string()
-            } else {
-                format!(
-                    "Gemini API Prepay is {:.0}% saturated (${:.2} left). Requests stop with HTTP 402 at $0.",
-                    wallet.saturation_pct, wallet.remaining_usd
-                )
-            };
-            let b = wrapped(&msg, &["banner", "red"]);
-            self.content.append(&b);
+    fn render_snapshot(self: &Rc<Self>, cfg: &Config, snap: &Snapshot, now: chrono::DateTime<Utc>) {
+        let wallet = &snap.wallet;
+        let level = Level::of(snap, cfg);
+        let chip = match level {
+            Level::Error => "NEEDS FIXING",
+            Level::ApiCritical => "API CAP WARNING",
+            _ if wallet.api_locked => "API LOCKED",
+            Level::ApiActive => "PAID API ACTIVE",
+            Level::Locked => "API LOCKED",
+            Level::Cooldown => "ON RESET",
+            Level::Low => "LOW QUOTA",
+            Level::Ok => "INCLUDED 5H",
+            Level::Idle => "IDLE",
+        };
+        self.update_header(&Lamp::build(snap, cfg, now).class, chip, cfg);
+        self.lock_button.set_label(if wallet.api_locked {
+            "Unlock API"
+        } else {
+            "Lock API"
+        });
+        self.lock_button.remove_css_class("locked");
+        self.lock_button.remove_css_class("warn");
+        if wallet.api_locked {
+            self.lock_button.add_css_class("locked");
         } else if wallet.api_active {
-            let msg = format!(
-                "Paid Gemini API active ({}): spending Prepay balance (${:.2} / ${:.2}).",
-                cfg.default_model, wallet.spent_usd, wallet.deposit_usd
-            );
-            self.content.append(&wrapped(&msg, &["banner", "orange"]));
-        } else if wallet.api_locked {
+            self.lock_button.add_css_class("warn");
+        }
+        match self.tab.get() {
+            Tab::Overview => self.render_overview(snap, cfg, now),
+            Tab::Ledger => self.render_ledger(wallet),
+        }
+    }
+
+    fn render_banners(&self, snap: &Snapshot, cfg: &Config) {
+        let wallet = &snap.wallet;
+        for p in &snap.problems {
+            self.content.append(&wrapped(
+                &format!("{p}. Paid calls are refused until then."),
+                &["banner", "red"],
+            ));
+        }
+        if wallet.api_locked {
             self.content.append(&wrapped(
                 "Paid API calls are LOCKED by tender. Middle-click Waybar or click Unlock API to allow `tender gen`.",
                 &["banner"],
             ));
         }
+        if wallet.exhausted_402 {
+            self.content.append(&wrapped(
+                "Gemini API Prepay balance hit $0 (HTTP 402). Add credits in AI Studio, then click +$25 or run `tender topup`.",
+                &["banner", "red"],
+            ));
+        } else if wallet.is_critical(cfg) {
+            self.content.append(&wrapped(
+                &format!(
+                    "Gemini API Prepay is {:.0}% saturated (${:.2} left). tender stops paid calls at the deposit.",
+                    wallet.saturation_pct, wallet.remaining_usd
+                ),
+                &["banner", "red"],
+            ));
+        } else if wallet.api_active {
+            self.content.append(&wrapped(
+                &format!(
+                    "Paid Gemini API active ({}): ${:.2} of ${:.2} Prepay spent.",
+                    cfg.default_model, wallet.spent_usd, wallet.deposit_usd
+                ),
+                &["banner", "orange"],
+            ));
+        }
+        if let Some(line) = batch_line(wallet) {
+            self.content.append(&wrapped(&line, &["small", "dim"]));
+        }
+    }
+
+    fn render_overview(self: &Rc<Self>, snap: &Snapshot, cfg: &Config, now: chrono::DateTime<Utc>) {
+        let (agy, wallet) = (&snap.agy, &snap.wallet);
+        self.render_banners(snap, cfg);
 
         // Card 1: Antigravity 5h included bucket
         let agy_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -520,15 +610,12 @@ impl Drawer {
         };
         let agy_color = if agy.on_cooldown {
             "yellow"
-        } else if agy.used > 0 {
-            let pct_left = (agy.remaining as f64 / agy.estimated_cap.max(1) as f64) * 100.0;
-            if pct_left < cfg.low_threshold_pct as f64 {
-                "yellow"
-            } else {
-                "frost"
-            }
-        } else {
+        } else if agy.used == 0 {
             "dim"
+        } else if agy.is_low(cfg.low_threshold_pct) {
+            "yellow"
+        } else {
+            "frost"
         };
         let agy_val = label(&agy_val_str, &["meter-val", agy_color]);
         agy_top.append(&agy_title);
@@ -592,8 +679,7 @@ impl Drawer {
         let api_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let api_title = label(&format!("Gemini API Prepay ({short_m})"), &["meter-title"]);
         api_title.set_hexpand(true);
-        let api_color = if wallet.exhausted_402 || wallet.saturation_pct >= cfg.api_warn_pct as f64
-        {
+        let api_color = if wallet.is_critical(cfg) {
             "red"
         } else if wallet.api_active {
             "orange"
@@ -643,65 +729,6 @@ impl Drawer {
         api_sub.append(&api_r);
         api_card.append(&api_sub);
         self.content.append(&api_card);
-
-        // Action row
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        actions.set_homogeneous(true);
-
-        let b_lock = gtk::Button::with_label(if wallet.api_locked {
-            "Unlock API"
-        } else {
-            "Lock API"
-        });
-        b_lock.add_css_class("action");
-        if wallet.api_locked {
-            b_lock.add_css_class("locked");
-        } else if wallet.api_active {
-            b_lock.add_css_class("warn");
-        }
-        b_lock.set_focus_on_click(false);
-        let w = Rc::downgrade(self);
-        b_lock.connect_clicked(move |_| {
-            if let Some(d) = w.upgrade() {
-                d.send_cli(["lock-toggle"]);
-            }
-        });
-
-        let b_topup = gtk::Button::with_label("+$25");
-        b_topup.add_css_class("action");
-        b_topup.set_focus_on_click(false);
-        let w = Rc::downgrade(self);
-        b_topup.connect_clicked(move |_| {
-            if let Some(d) = w.upgrade() {
-                d.send_cli(["topup", "25"]);
-            }
-        });
-
-        let b_bill = gtk::Button::with_label("Billing");
-        b_bill.add_css_class("action");
-        b_bill.set_focus_on_click(false);
-        let w = Rc::downgrade(self);
-        b_bill.connect_clicked(move |_| {
-            if let Some(d) = w.upgrade() {
-                d.send_cli(["open-billing"]);
-            }
-        });
-
-        let b_ref = gtk::Button::with_label("Refresh");
-        b_ref.add_css_class("action");
-        b_ref.set_focus_on_click(false);
-        let w = Rc::downgrade(self);
-        b_ref.connect_clicked(move |_| {
-            if let Some(d) = w.upgrade() {
-                d.render();
-            }
-        });
-
-        actions.append(&b_lock);
-        actions.append(&b_topup);
-        actions.append(&b_bill);
-        actions.append(&b_ref);
-        self.content.append(&actions);
     }
 
     fn render_ledger(self: &Rc<Self>, wallet: &WalletSummary) {
@@ -722,7 +749,10 @@ impl Drawer {
         self.content.append(&sum);
 
         self.content.append(&label(
-            &format!("RECENT API CALLS ({})", wallet.recent.len()),
+            &format!(
+                "RECENT API CALLS ({})",
+                wallet.recent.len().min(LEDGER_ROWS)
+            ),
             &["section-label"],
         ));
 
@@ -738,7 +768,7 @@ impl Drawer {
         }
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 5);
-        for e in wallet.recent.iter().take(12) {
+        for e in wallet.recent.iter().take(LEDGER_ROWS) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             row.add_css_class("ledger-row");
 
@@ -752,12 +782,18 @@ impl Drawer {
             left.set_ellipsize(gtk::pango::EllipsizeMode::End);
             left.set_hexpand(true);
 
-            let right_txt = if e.http_status == 200 {
-                format!("${:.4}", e.cost_usd)
-            } else {
-                format!("HTTP {}", e.http_status)
+            let about = if e.estimated { "~" } else { "" };
+            let right_txt = match (e.http_status, &e.error) {
+                (200, None) => format!("{about}${:.4}", e.cost_usd),
+                (200, Some(_)) => format!("no image · {about}${:.4}", e.cost_usd),
+                (0, _) => format!("no answer · {about}${:.4}", e.cost_usd),
+                (code, _) => format!("HTTP {code}"),
             };
-            let right_cls = if e.http_status == 200 { "frost" } else { "red" };
+            let right_cls = if e.http_status == 200 && e.error.is_none() {
+                "frost"
+            } else {
+                "red"
+            };
             let right = label(&right_txt, &["meter-val", right_cls]);
 
             row.append(&left);

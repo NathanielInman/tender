@@ -1,17 +1,20 @@
 //! Linux event loop, IPC socket, compositor drawer coordination, and config/state file watches.
 
 use crate::drawer::{Drawer, Msg, Tab};
+use anyhow::Context;
 use async_channel::Sender;
 use bar_anchor::{Anchor, drawers};
 use gtk::gio;
 use gtk::prelude::*;
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tender_core::config::Config;
-use tender_core::paths;
+use tender_core::paths::Paths;
+use tender_core::store::FileLock;
 use tender_core::waybar;
 
 #[derive(Deserialize)]
@@ -75,15 +78,20 @@ fn parse_args() -> Result<CliOpts, i32> {
     Ok(opts)
 }
 
-fn socket_listener(tx: Sender<Msg>) {
-    let sock_path = paths::board_socket();
-    if let Some(parent) = sock_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::remove_file(&sock_path);
-    let Ok(listener) = UnixListener::bind(&sock_path) else {
-        return;
+/// Take the single-instance lock and the control socket. `None` when another board holds them.
+fn claim(paths: &Paths) -> anyhow::Result<Option<(FileLock, UnixListener)>> {
+    let Some(lock) = FileLock::try_exclusive(&paths.board_lock())? else {
+        return Ok(None);
     };
+    // Ours now, so a socket left here belongs to a board that died.
+    let sock = paths.board_socket();
+    let _ = std::fs::remove_file(&sock);
+    let listener =
+        UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
+    Ok(Some((lock, listener)))
+}
+
+fn serve(listener: UnixListener, tx: Sender<Msg>) {
     for stream in listener.incoming().flatten() {
         handle_client(stream, &tx);
     }
@@ -120,13 +128,14 @@ fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-fn start_watches(tx: Sender<Msg>) {
+fn start_watches(paths: &Paths, tx: Sender<Msg>) {
     let watch_paths: Vec<(PathBuf, bool)> = vec![
-        (paths::state_file(), false),
-        (paths::ledger_file(), false),
-        (paths::active_dir(), false),
-        (paths::config_file(), true),
-        (paths::style_file(), true),
+        (paths.state_file(), false),
+        (paths.ledger_file(), false),
+        (paths.active_dir(), false),
+        (paths.batches_dir(), false),
+        (paths.config_file(), true),
+        (paths.style_file(), true),
         (waybar::style_path(), true),
     ];
     std::thread::spawn(move || {
@@ -155,10 +164,6 @@ fn start_watches(tx: Sender<Msg>) {
     });
 }
 
-pub fn load_config() -> Config {
-    Config::load(&paths::config_file()).unwrap_or_default()
-}
-
 pub fn find_monitor(connector: &str) -> Option<gtk::gdk::Monitor> {
     let display = gtk::gdk::Display::default()?;
     let list = display.monitors();
@@ -181,16 +186,33 @@ pub fn run() -> i32 {
 
     let flags = gio::ApplicationFlags::NON_UNIQUE;
     let app = gtk::Application::new(None::<&str>, flags);
+    let is_shot = opts.shot_out.is_some();
     let initial_anchor = opts.anchor;
     let shot_out = opts.shot_out;
     let shot_tab = opts.shot_tab;
 
+    let paths = Paths::from_env();
+    let claimed = if is_shot {
+        None
+    } else {
+        match claim(&paths) {
+            Ok(Some(c)) => Some(c),
+            // Started twice at once; the other one is opening.
+            Ok(None) => return 0,
+            Err(e) => {
+                eprintln!("tender-board: {e:#}");
+                return 1;
+            }
+        }
+    };
+    let (lock, listener) = claimed.unzip();
+    let listener = RefCell::new(listener);
+
     let (tx, rx) = async_channel::unbounded::<Msg>();
-    let is_shot = shot_out.is_some();
 
     app.connect_activate(move |app| {
-        let cfg = load_config();
-        crate::theme::apply(&cfg);
+        let cfg = Config::load(&paths.config_file()).unwrap_or_default();
+        crate::theme::apply(&cfg, &paths);
 
         let drawer = Drawer::new(app, tx.clone(), !is_shot);
         if let Some(out) = &shot_out {
@@ -208,9 +230,11 @@ pub fn run() -> i32 {
         })
         .ok();
 
-        let tx_sock = tx.clone();
-        std::thread::spawn(move || socket_listener(tx_sock));
-        start_watches(tx.clone());
+        if let Some(listener) = listener.take() {
+            let tx_sock = tx.clone();
+            std::thread::spawn(move || serve(listener, tx_sock));
+        }
+        start_watches(&paths, tx.clone());
 
         let tx_tick = tx.clone();
         gtk::glib::timeout_add_local(Duration::from_secs(2), move || {
@@ -234,5 +258,7 @@ pub fn run() -> i32 {
         });
     });
 
-    app.run_with_args::<&str>(&[]).into()
+    let code = app.run_with_args::<&str>(&[]).into();
+    drop(lock);
+    code
 }
