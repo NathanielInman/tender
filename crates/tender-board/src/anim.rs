@@ -38,6 +38,8 @@ mod imp {
         pub ticking: Cell<bool>,
         pub closing: Cell<Option<(i64, f64)>>,
         pub on_done: RefCell<Option<Box<dyn Fn()>>>,
+        /// Counts plays, so a fallback timer from an earlier one does nothing.
+        pub play: Cell<u64>,
     }
 
     impl Default for Spring {
@@ -54,6 +56,7 @@ mod imp {
                 ticking: Cell::new(false),
                 closing: Cell::new(None),
                 on_done: RefCell::new(None),
+                play: Cell::new(0),
             }
         }
     }
@@ -136,12 +139,14 @@ impl Spring {
 
     pub fn play_in(&self, delay_ms: u32) {
         let imp = self.imp();
+        imp.play.set(imp.play.get() + 1);
+        imp.on_done.take();
+        imp.closing.set(None);
         if !animations_enabled() {
             imp.progress.set(1.0);
             self.queue_draw();
             return;
         }
-        imp.closing.set(None);
         imp.progress.set(0.0);
         imp.velocity.set(0.0);
         imp.target.set(1.0);
@@ -154,6 +159,8 @@ impl Spring {
 
     pub fn play_out(&self, done: impl Fn() + 'static) {
         let imp = self.imp();
+        let play = imp.play.get() + 1;
+        imp.play.set(play);
         if !animations_enabled() {
             imp.progress.set(1.0);
             done();
@@ -166,7 +173,10 @@ impl Spring {
         glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
             let Some(w) = weak.upgrade() else { return };
             let imp = w.imp();
-            if let Some(cb) = imp.on_done.borrow_mut().take() {
+            if imp.play.get() != play {
+                return;
+            }
+            if let Some(cb) = imp.on_done.take() {
                 imp.closing.set(None);
                 imp.progress.set(1.0);
                 imp.velocity.set(0.0);
@@ -209,7 +219,7 @@ impl Spring {
                 if k >= 1.0 {
                     imp.closing.set(None);
                     imp.ticking.set(false);
-                    if let Some(done) = imp.on_done.borrow_mut().take() {
+                    if let Some(done) = imp.on_done.take() {
                         done();
                     }
                     return glib::ControlFlow::Break;
