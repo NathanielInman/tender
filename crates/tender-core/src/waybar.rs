@@ -9,7 +9,6 @@ pub struct BarTheme {
     pub font: Option<String>,
     pub background: Option<String>,
     pub foreground: Option<String>,
-    pub border: Option<String>,
     pub hover: Option<String>,
     pub colors: BTreeMap<String, String>,
 }
@@ -75,6 +74,25 @@ fn strip_css_comments(s: &str) -> String {
     out
 }
 
+/// The literal `value` stands for, or `None` if that cannot be told from this file.
+fn literal_color(value: &str, colors: &BTreeMap<String, String>) -> Option<String> {
+    let v = value.trim();
+    if let Some(name) = v.strip_prefix('@') {
+        return colors.get(name).cloned();
+    }
+    let lower = v.to_ascii_lowercase();
+    let hex = v.strip_prefix('#').is_some_and(|h| {
+        matches!(h.len(), 3 | 4 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
+    });
+    let func = ["rgb(", "rgba(", "hsl(", "hsla("]
+        .iter()
+        .any(|f| lower.starts_with(f))
+        && v.ends_with(')')
+        && !v.contains('@');
+    let named = !v.is_empty() && v.chars().all(|c| c.is_ascii_alphabetic());
+    (hex || func || named).then(|| v.to_string())
+}
+
 fn first_color(value: &str, colors: &BTreeMap<String, String>) -> Option<String> {
     for word in value.split_whitespace() {
         let w = word.trim_end_matches([';', ',']);
@@ -91,6 +109,7 @@ fn first_color(value: &str, colors: &BTreeMap<String, String>) -> Option<String>
     for f in ["rgba(", "rgb("] {
         if let Some(i) = lower.find(f)
             && let Some(j) = value[i..].find(')')
+            && !value[i..i + j].contains('@')
         {
             return Some(value[i..i + j + 1].to_string());
         }
@@ -118,8 +137,11 @@ pub fn parse_style(css: &str) -> BarTheme {
         if let Some(rest) = l.strip_prefix("@define-color ")
             && let Some((name, val)) = rest.split_once(char::is_whitespace)
         {
-            let v = val.trim().trim_end_matches(';').trim().to_string();
-            theme.colors.insert(name.trim().to_string(), v);
+            // Only a literal is any use elsewhere: the name behind an `@reference` may be
+            // defined in a file that is not read here.
+            if let Some(v) = literal_color(val.trim().trim_end_matches(';'), &theme.colors) {
+                theme.colors.insert(name.trim().to_string(), v);
+            }
         } else {
             blocks_src.push_str(line);
             blocks_src.push('\n');
@@ -154,11 +176,6 @@ pub fn parse_style(css: &str) -> BarTheme {
             if let Some(fg) = decl(body, "color") {
                 theme.foreground = first_color(fg, &theme.colors).or(theme.foreground);
             }
-        }
-        if theme.border.is_none()
-            && let Some(b) = decl(body, "border").or_else(|| decl(body, "border-color"))
-        {
-            theme.border = first_color(b, &theme.colors);
         }
         if sel.contains(":hover")
             && theme.hover.is_none()
@@ -214,16 +231,31 @@ pub fn parse_config(raw: &str) -> BarLayout {
         .get("height")
         .and_then(|v| v.as_u64())
         .and_then(|h| u32::try_from(h).ok());
-    let contains_tender = |key: &str| -> bool {
-        obj.get(key)
-            .and_then(|v| v.as_array())
+    let holds_tender = |v: &serde_json::Value| {
+        v.as_array()
             .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("custom/tender")))
+    };
+    // The module itself, or any group holding it.
+    let mut names = vec!["custom/tender".to_string()];
+    if let Some(map) = obj.as_object() {
+        for (k, v) in map {
+            if k.starts_with("group/") && v.get("modules").is_some_and(holds_tender) {
+                names.push(k.clone());
+            }
+        }
+    }
+    let contains_tender = |key: &str| {
+        obj.get(key).and_then(|v| v.as_array()).is_some_and(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|x| names.iter().any(|n| n == x))
+        })
     };
     let along = if contains_tender("modules-left") {
         Some(0.05)
     } else if contains_tender("modules-center") {
         Some(0.5)
-    } else if contains_tender("modules-right") || obj.get("group/pill-lamps").is_some() {
+    } else if contains_tender("modules-right") {
         Some(0.86)
     } else {
         None
@@ -254,10 +286,26 @@ mod tests {
             Some("#88C0D0")
         );
 
-        let cfg = r#"{ "position": "bottom", "height": 34, "group/pill-lamps": {} }"#;
+        let cfg = r#"{ "position": "bottom", "height": 34, // comment
+            "modules-right": ["clock", "group/any-name"],
+            "group/any-name": { "modules": ["custom/x", "custom/tender"] } }"#;
         let layout = parse_config(cfg);
         assert_eq!(layout.position.as_deref(), Some("bottom"));
         assert_eq!(layout.height, Some(34));
         assert_eq!(layout.along, Some(0.86));
+    }
+
+    #[test]
+    fn only_colors_known_to_be_literal_are_kept() {
+        let theme = parse_style(
+            "@define-color blue #81A1C1;\n@define-color frost @blue;\n@define-color ok @elsewhere;\n@define-color bad shade(@red, 0.5);\n@define-color held yellow;\nwindow#waybar { background: @nowhere; color: rgb(1, 2, 3); }",
+        );
+        let get = |n: &str| theme.colors.get(n).map(String::as_str);
+        assert_eq!(get("frost"), Some("#81A1C1"));
+        assert_eq!(get("held"), Some("yellow"));
+        assert_eq!(get("ok"), None);
+        assert_eq!(get("bad"), None);
+        assert_eq!(theme.background, None);
+        assert_eq!(theme.foreground.as_deref(), Some("rgb(1, 2, 3)"));
     }
 }
