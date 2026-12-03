@@ -8,33 +8,42 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 
 - **Antigravity 5h fuel watch:** Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` (and `~/.gemini/antigravity/brain`) with an mtime-cached parser to estimate remaining capacity and capture exact `quotaResetTimeStamp` values on `429 QUOTA_EXHAUSTED`.
 - **Ultra-first & image-only API wrapper (`tender gen`, `tender batch`):** Refuses paid API calls while Antigravity's Ultra 5h bucket still has included headroom (unless `--allow-paid` is passed), restricts models to `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`, and reads only `NANO_BANANA_API_KEY` via `broker exec --request`. `tender batch` submits async Gemini Batch API jobs at 50% off standard pricing on `gemini-nano-banana-2.1` and `gemini-3.1-flash-lite-image`.
-- **Exact Prepay saturation ledger:** Computes dollar cost directly from `usage` / `usageMetadata` (`service_tier`), tracks `$spent / $deposit`, and halts immediately on local cap, kill-switch lock, or `HTTP 402`.
+- **Exact Prepay ledger:** Computes dollar cost from `usage` / `usageMetadata` and logs it before the image is decoded or written, so a paid call always shows up. Every purchase is checked against the deposit together with calls in flight and batches not collected yet, and tender stops at the local cap, the kill-switch or `HTTP 402`.
+- **Paid images are not thrown away:** An image that can't be written goes to `~/.local/state/tender/recovered/`, an existing file is kept unless you pass `--overwrite`, and a batch stays collectable until every image in it is saved. A submit whose answer got lost is recorded, and `tender batch recover` finds the batch instead of buying it again.
 - **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
-- **Waybar lamp + GTK4 drawer (`tender-board`):** Six clear states in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, plus `locked`). Click opens the anchored `bar-anchor` drawer (`Overview` and `Ledger`); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
+- **Waybar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview` and `Ledger`); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
 
 ## Commands
 
 ```sh
 tender bar                                   # Waybar JSON stream
 tender toggle [--center]                     # Toggle GTK4 drawer
+tender show [--center]                       # Open the drawer
 tender status [--json]                       # Show 5h bucket + Prepay wallet
 tender gen [-p|--prompt] "..." -o out.png    # Paid Gemini API generation via broker
-  [--model gemini-nano-banana-2.1] [--ref img.png]... [--aspect 1:1] [--size 1K] [--tag name] [--allow-paid] [--dry-run]
+  [--model gemini-nano-banana-2.1] [--ref img.png]... [--aspect 1:1] [--size 1K] [--tag name] [--allow-paid] [--overwrite] [--dry-run]
 tender batch submit <manifest.jsonl|->       # Async batch (50% off NB 2.1 / Lite)
-  [--model ...] [--size 1K] [--aspect 1:1] [--tag name] [--wait] [--allow-paid] [--dry-run]
+  [--model ...] [--size 1K] [--aspect 1:1] [--tag name] [--wait] [--allow-paid] [--overwrite] [--dry-run]
 tender batch status [<id>] [--local]         # Poll remote or inspect local batch jobs
-tender batch collect [<id>|--all]            # Download images and log discounted costs
-tender batch cancel <id>                     # Cancel a running batch job
+tender batch collect [<id>|--all]            # Save images and log discounted costs (default: all)
+tender batch cancel <id>...                  # Ask the API to stop batches
+tender batch recover [<id>]                  # Find batches whose submit was interrupted
+tender batch discard <id> [--force]          # Stop tracking a batch
 tender lock | unlock | lock-toggle           # API kill-switch
 tender deposit <usd> [--reset-spent]         # Set Prepay deposit (optionally new cycle)
 tender topup <usd>                           # Add USD to deposit and clear 402 block
 tender record-spend <usd> --model <id>       # Log an external/manual API call
 tender ledger [--limit N] [--all] [--json]   # View recent API calls
+tender ledger --repair                       # Drop unreadable lines, keeping the original
 tender open-billing                          # Open https://aistudio.google.com/billing
-tender doctor                                # Check config, brains, broker key, and board
+tender doctor                                # Check config, state, ledger, batches, broker and board
 ```
 
-## Build and install
+Exit codes: `0` done, `1` failed and nothing bought, `2` bad arguments, `3` bought but an image was refused or not saved, `4` outcome unknown (may have been bought), `5` refused by tender, `6` rate limited.
+
+## Install
+
+Linux binaries for x86_64 and aarch64 are on the [releases page](https://github.com/NathanielInman/tender/releases). Both need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself:
 
 ```sh
 sudo pacman -S --needed gtk4 gtk4-layer-shell
