@@ -4,6 +4,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::credits::{Empty, Outage, format_wait, outage};
 use crate::ledger::WalletSummary;
 use crate::snapshot::Snapshot;
 
@@ -40,41 +41,50 @@ pub enum Level {
     Error,
     ApiCritical,
     ApiActive,
+    /// A credit service is empty and its refill is more than `credit_long_wait_days` away.
+    CreditsOut,
     Cooldown,
     Low,
+    /// A credit service is empty and refills soon.
+    CreditsWait,
     Ok,
     Locked,
     Idle,
 }
 
 impl Level {
-    pub const ALL: [Level; 8] = [
+    pub const ALL: [Level; 10] = [
         Level::Error,
         Level::ApiCritical,
         Level::ApiActive,
+        Level::CreditsOut,
         Level::Cooldown,
         Level::Low,
+        Level::CreditsWait,
         Level::Ok,
         Level::Locked,
         Level::Idle,
     ];
 
-    pub fn of(snap: &Snapshot, cfg: &Config) -> Self {
+    pub fn of(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Self {
         let (agy, wallet) = (&snap.agy, &snap.wallet);
+        let out = outage(&snap.credits, cfg, now);
         if !snap.problems.is_empty() {
             Level::Error
         } else if wallet.is_critical(cfg) {
             Level::ApiCritical
         } else if wallet.api_active {
             Level::ApiActive
+        } else if out.as_ref().is_some_and(|o| o.long) {
+            Level::CreditsOut
         } else if agy.on_cooldown {
             Level::Cooldown
+        } else if agy.used > 0 && agy.is_low(cfg.low_threshold_pct) {
+            Level::Low
+        } else if out.is_some() {
+            Level::CreditsWait
         } else if agy.used > 0 {
-            if agy.is_low(cfg.low_threshold_pct) {
-                Level::Low
-            } else {
-                Level::Ok
-            }
+            Level::Ok
         } else if wallet.api_locked {
             Level::Locked
         } else {
@@ -87,12 +97,35 @@ impl Level {
             Level::Error => "error",
             Level::ApiCritical => "api-critical",
             Level::ApiActive => "api-active",
+            Level::CreditsOut => "credits-out",
             Level::Cooldown => "cooldown",
             Level::Low => "low",
+            Level::CreditsWait => "credits-wait",
             Level::Ok => "ok",
             Level::Locked => "locked",
             Level::Idle => "idle",
         }
+    }
+}
+
+/// What is empty and until when: `Suno downloads empty until Dec 13 08:40 (5d)`.
+pub fn outage_line(o: &Outage, snap: &Snapshot) -> String {
+    let what = match o.empty {
+        Empty::Credits => o.name.clone(),
+        Empty::Downloads => format!("{} downloads", o.name),
+    };
+    let until = snap
+        .credits
+        .iter()
+        .find(|v| v.name == o.name)
+        .and_then(|v| v.next_reset);
+    match (until, o.wait_secs) {
+        (Some(t), Some(w)) => format!(
+            "{what} empty until {} ({})",
+            crate::credits::format_when(t),
+            format_wait(w)
+        ),
+        _ => format!("{what} empty; its reset day is not set"),
     }
 }
 
@@ -182,14 +215,25 @@ impl Lamp {
         };
 
         let hints = "L-click drawer · M-click lock/unlock API · R-click billing";
-        let mut tip = vec!["Tender - Nano Banana".to_string(), agy_tip, api_tip];
+        let out = outage(&snap.credits, cfg, now);
+        let mut tip = vec!["Tender - generation fuel".to_string()];
+        tip.extend(out.as_ref().map(|o| outage_line(o, snap)));
+        tip.extend([agy_tip, api_tip]);
+        tip.extend(snap.credits.iter().map(|v| v.summary(now)));
         tip.extend(batch_line(wallet));
         tip.extend(snap.problems.iter().cloned());
+        tip.extend(snap.credit_problems.iter().cloned());
         tip.push(hints.to_string());
         let tooltip = tip.join("\n");
 
         let api_amount = format!("API ${:.0}/${:.0}", wallet.spent_usd, wallet.deposit_usd);
-        let level = Level::of(snap, cfg);
+        let level = Level::of(snap, cfg, now);
+        let wait = |o: &Option<Outage>| {
+            o.as_ref()
+                .and_then(|o| o.wait_secs)
+                .map(format_wait)
+                .unwrap_or_else(|| "?".into())
+        };
         let text = match level {
             Level::Error => format!("{SPARK} !"),
             Level::ApiCritical if wallet.exhausted_402 => "API $0 LEFT".to_string(),
@@ -198,6 +242,12 @@ impl Lamp {
                 (true, Some(hhmm)) => format!("{api_amount} · {RESET_GLYPH}{hhmm}"),
                 _ => api_amount,
             },
+            Level::CreditsOut => format!(
+                "{SPARK} {} {}",
+                out.as_ref().map(|o| o.abbr.as_str()).unwrap_or("?"),
+                wait(&out)
+            ),
+            Level::CreditsWait => format!("{SPARK} {}", wait(&out)),
             Level::Cooldown => format!(
                 "{SPARK} {RESET_GLYPH}{}",
                 reset_hhmm.as_deref().unwrap_or("?")
@@ -290,6 +340,9 @@ mod tests {
             wallet: summarize_wallet(&state, &[], &Config::default(), now, Activity::default()),
             state,
             problems: Vec::new(),
+            credits: Vec::new(),
+            spends: Vec::new(),
+            credit_problems: Vec::new(),
         }
     }
 
@@ -393,5 +446,55 @@ mod tests {
     fn countdowns_never_go_negative() {
         assert_eq!(format_duration_hm(-90), "0m");
         assert_eq!(format_duration_hm(3661), "1h 1m");
+    }
+
+    fn empty_service(name: &str, wait_days: i64) -> crate::credits::ServiceView {
+        use crate::config::CreditConfig;
+        use crate::credits::{CreditsState, Reading, Source, view};
+        let now = Utc::now();
+        let mut st = CreditsState::default();
+        st.record(
+            "x",
+            Reading {
+                at: now,
+                source: Source::Live,
+                left: 0,
+                limit: Some(100),
+                dl_left: None,
+                dl_limit: None,
+                next_reset: Some(
+                    now + chrono::Duration::days(wait_days) + chrono::Duration::hours(1),
+                ),
+                plan: None,
+            },
+        );
+        let c = CreditConfig {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        view("x", &c, st.services.get("x"), &[], now)
+    }
+
+    #[test]
+    fn empty_credits_light_the_lamp() {
+        let cfg = Config::default();
+        let mut snap = base();
+        snap.credits.push(empty_service("Suno", 6));
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.class, "credits-wait");
+        assert!(lamp.text.ends_with("6d"), "{}", lamp.text);
+        assert!(
+            lamp.tooltip.contains("Suno empty until"),
+            "{}",
+            lamp.tooltip
+        );
+
+        snap.credits.push(empty_service("ElevenLabs", 20));
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.class, "credits-out");
+        assert!(lamp.text.ends_with("EL 20d"), "{}", lamp.text);
+
+        snap.wallet.api_active = true;
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "api-active");
     }
 }

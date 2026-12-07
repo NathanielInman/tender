@@ -38,6 +38,8 @@ pub fn status(rest: &[String]) -> Result<i32> {
         say_json(&json!({
             "lamp": lamp,
             "problems": snap.problems,
+            "credits": snap.credits,
+            "credit_problems": snap.credit_problems,
             "pending_batches": act.pending_batches(),
             "batches": {
                 "running": act.batches_running,
@@ -128,7 +130,13 @@ pub fn status(rest: &[String]) -> Result<i32> {
     if let Some(err) = &state.last_error {
         say!("Last error: {err}");
     }
+    for line in crate::cmd_credits::status_lines(&snap.credits, now) {
+        say!("{line}");
+    }
     for p in &snap.problems {
+        say!("PROBLEM: {p}");
+    }
+    for p in &snap.credit_problems {
         say!("PROBLEM: {p}");
     }
     Ok(i32::from(!snap.problems.is_empty()))
@@ -497,6 +505,30 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
         Ok(true) => line(true, "broker:", "NANO_BANANA_API_KEY present".into()),
         Ok(false) => line(false, "broker:", "NANO_BANANA_API_KEY is missing".into()),
         Err(e) => line(false, "broker:", format!("{e:#}")),
+    }
+    let (credit_views, _, credit_problems) = tender_core::snapshot::load_credits(&ctx, Utc::now());
+    for p in &credit_problems {
+        line(false, "credits:", format!(" {p}"));
+    }
+    let listed = crate::broker::secrets().unwrap_or_default();
+    for v in &credit_views {
+        let reach = match tender_core::credits::key_env(&v.reader) {
+            Some(env) if listed.iter().any(|(n, _)| n == env) => format!("read with {env}"),
+            Some(env) => {
+                line(
+                    false,
+                    "credits:",
+                    format!(" {}: broker has no {env}", v.key),
+                );
+                continue;
+            }
+            None => "reported with `tender credits set`".into(),
+        };
+        let day = match v.reset_source {
+            tender_core::credits::ResetSource::Unknown => "reset day not set".to_string(),
+            s => format!("resets {:?}", s).to_lowercase(),
+        };
+        line(true, "credits:", format!(" {} ({reach}, {day})", v.key));
     }
 
     #[cfg(target_os = "linux")]

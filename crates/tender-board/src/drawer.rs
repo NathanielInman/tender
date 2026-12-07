@@ -520,12 +520,14 @@ impl Drawer {
 
     fn render_snapshot(self: &Rc<Self>, cfg: &Config, snap: &Snapshot, now: chrono::DateTime<Utc>) {
         let wallet = &snap.wallet;
-        let level = Level::of(snap, cfg);
+        let level = Level::of(snap, cfg, now);
         let chip = match level {
             Level::Error => "NEEDS FIXING",
             Level::ApiCritical => "API CAP WARNING",
             _ if wallet.api_locked => "API LOCKED",
             Level::ApiActive => "PAID API ACTIVE",
+            Level::CreditsOut => "CREDITS OUT",
+            Level::CreditsWait => "CREDITS EMPTY",
             Level::Locked => "API LOCKED",
             Level::Cooldown => "ON RESET",
             Level::Low => "LOW QUOTA",

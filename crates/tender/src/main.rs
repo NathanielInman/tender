@@ -1,9 +1,11 @@
-//! `tender`: Nano Banana fuel tracker, paid Gemini API wrapper, and Waybar lamp module.
+//! `tender`: fuel gauge for paid generation (Nano Banana quota and Prepay, plus monthly credit
+//! services such as ElevenLabs, Suno and Meshy), paid Gemini API wrapper, and Waybar lamp.
 
 mod args;
 mod broker;
 mod cmd_bar;
 mod cmd_batch;
+mod cmd_credits;
 mod cmd_gen;
 mod cmd_wallet;
 mod out;
@@ -14,7 +16,7 @@ use out::{note, say};
 use tender_core::error::exit_code;
 
 const USAGE: &str = "\
-tender: Nano Banana quota monitor and Prepay API dispenser
+tender: generation fuel gauge (Nano Banana quota, Prepay, monthly credits) and Prepay API dispenser
 
 Usage:
   tender bar                      Waybar custom module (prints JSON lines on changes)
@@ -39,6 +41,16 @@ Usage:
   tender batch discard <id> [--force]
                                   Stop tracking a batch
   tender status [--json]          Print Antigravity 5h bucket and Prepay wallet status
+  tender credits [--json]         Show monthly credit services ([credits.*] in config.toml)
+  tender credits read [<service>...] [--if-granted] [--quiet]
+                                  Read balances from the APIs through broker (asks for a grant;
+                                  --if-granted only uses one that is already live)
+  tender credits set <service> --left N [--limit N] [--dl-left N] [--dl-limit N]
+                     [--next-reset <RFC 3339>] [--plan <name>]
+                                  Record a balance someone checked (Suno: after account-usage)
+  tender credits spend <service> <credits> [--downloads N] [--what <text>] [--tag <label>]
+                                  Record credits spent, so the balance drops before the next read
+  tender credits open <service>   Open the service's usage page (`url` in its config)
   tender lock                     Lock paid API calls (kill-switch)
   tender unlock                   Unlock paid API calls
   tender lock-toggle              Toggle paid API lock state
@@ -97,6 +109,7 @@ fn run(args: &[String]) -> Result<i32> {
         "gen" => cmd_gen::run(rest),
         "batch" => cmd_batch::run(rest),
         "status" => cmd_wallet::status(rest),
+        "credits" => cmd_credits::run(rest),
         "lock" => cmd_wallet::set_lock("lock", Some(true), rest),
         "unlock" => cmd_wallet::set_lock("unlock", Some(false), rest),
         "lock-toggle" => cmd_wallet::set_lock("lock-toggle", None, rest),

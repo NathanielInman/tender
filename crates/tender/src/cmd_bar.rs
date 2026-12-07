@@ -51,7 +51,10 @@ pub fn bar(rest: &[String]) -> Result<i32> {
         paths.config_file(),
         paths.active_dir(),
         paths.batches_dir(),
+        paths.credits_file(),
+        paths.credits_ledger_file(),
     ];
+    let mut reader = CreditReader::default();
     let mut out = std::io::stdout().lock();
     let mut scanner = TranscriptScanner::default();
     let mut last_line = String::new();
@@ -64,6 +67,7 @@ pub fn bar(rest: &[String]) -> Result<i32> {
         if due || now != seen {
             seen = now;
             last_eval = Some(Instant::now());
+            reader.tick(&paths);
             let line = build(&mut scanner).with_pango_tooltip().to_json_line();
             if line != last_line {
                 if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
@@ -75,6 +79,47 @@ pub fn bar(rest: &[String]) -> Result<i32> {
         std::thread::sleep(Duration::from_millis(350));
     }
     Ok(0)
+}
+
+/// Reads credit balances now and then, only through a broker grant that is already live (an
+/// agent or person just used that service). It never asks for one: no window ever pops up.
+#[derive(Default)]
+struct CreditReader {
+    last: Option<Instant>,
+    child: Option<std::process::Child>,
+}
+
+impl CreditReader {
+    fn tick(&mut self, paths: &Paths) {
+        if let Some(c) = &mut self.child {
+            match c.try_wait() {
+                Ok(None) => return,
+                _ => self.child = None,
+            }
+        }
+        let Ok(cfg) = tender_core::config::Config::load(&paths.config_file()) else {
+            return;
+        };
+        let every = Duration::from_secs(cfg.credit_read_every_mins * 60);
+        let readable = cfg
+            .credits
+            .iter()
+            .any(|(k, c)| tender_core::credits::key_env(c.reader(k)).is_some());
+        if every.is_zero() || !readable || self.last.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        self.child = std::process::Command::new(exe)
+            .args(["credits", "read", "--if-granted", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

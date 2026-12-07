@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use crate::Ctx;
 use crate::antigravity::{AntigravityStatus, TranscriptScanner};
 use crate::batch::job::count_batches;
+use crate::credits::{CreditsState, ServiceView, Spend, load_spends, views};
 use crate::ledger::{Activity, Ledger, State, WalletSummary, live_markers, summarize_wallet};
 use crate::paths::Paths;
 
@@ -17,6 +18,29 @@ pub struct Snapshot {
     pub wallet: WalletSummary,
     /// Things the owner should fix. Paid calls are refused while any is present.
     pub problems: Vec<String>,
+    /// Monthly credit services from `[credits.*]`, in drawer order.
+    pub credits: Vec<ServiceView>,
+    /// Credits reported spent at those services (`tender credits spend`), oldest first.
+    pub spends: Vec<Spend>,
+    /// Damaged credit files. Shown, but they never stop a paid image call.
+    pub credit_problems: Vec<String>,
+}
+
+/// Credit services as of `now`. A damaged file is reported, not fatal.
+pub fn load_credits(ctx: &Ctx, now: DateTime<Utc>) -> (Vec<ServiceView>, Vec<Spend>, Vec<String>) {
+    let mut problems = Vec::new();
+    let state = CreditsState::load(&ctx.paths.credits_file()).unwrap_or_else(|e| {
+        problems.push(format!("{e:#}"));
+        CreditsState::default()
+    });
+    let (spends, bad) = load_spends(&ctx.paths.credits_ledger_file()).unwrap_or_else(|e| {
+        problems.push(format!("{e:#}"));
+        (Vec::new(), 0)
+    });
+    if bad > 0 {
+        problems.push(format!("credits-ledger.jsonl has {bad} unreadable line(s)"));
+    }
+    (views(&ctx.cfg, &state, &spends, now), spends, problems)
 }
 
 pub fn activity(paths: &Paths, now: DateTime<Utc>) -> Activity {
@@ -66,11 +90,15 @@ impl Snapshot {
                 act.batches_unreadable
             ));
         }
+        let (credits, spends, credit_problems) = load_credits(ctx, now);
         Ok(Self {
             agy,
             state,
             wallet,
             problems,
+            credits,
+            spends,
+            credit_problems,
         })
     }
 }
