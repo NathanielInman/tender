@@ -297,3 +297,105 @@ button.action.locked {
 .small {
     font-size: 11px;
 }
+
+.banner.yellow {
+    background-color: alpha(@td_held, 0.12);
+    border-color: alpha(@td_held, 0.45);
+    color: #f3e3bf;
+}
+
+.card.clickable:hover {
+    border-color: alpha(@td_accent, 0.35);
+    background-color: @td_tile;
+}
+
+.card.faded {
+    border-style: dashed;
+    border-color: alpha(#d8dee9, 0.22);
+}
+
+.pill {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+}
+
+.pill.live {
+    background-color: alpha(@td_accent, 0.16);
+    color: @td_accent;
+}
+
+.pill.reported {
+    background-color: alpha(@td_blue, 0.18);
+    color: @td_blue;
+}
+
+.pill.stale,
+.pill.assumed {
+    background-color: alpha(@td_dim, 0.16);
+    color: @td_dim;
+}
+
+.pill.assumed {
+    border: 1px dashed alpha(@td_held, 0.6);
+}
+
+.abbr {
+    font-family: monospace;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background-color: alpha(#4c566a, 0.5);
+    color: @td_dim;
+}
+
+.big-number {
+    font-family: monospace;
+    font-size: 26px;
+    font-weight: 700;
+    color: @td_fg;
+}
+
+.lane-unset {
+    border: 1px dashed alpha(@td_dim, 0.5);
+    border-radius: 4px;
+    font-size: 10px;
+}
+
+.yellow-text {
+    color: @td_held;
+}
+
+.green-text {
+    color: @td_ok;
+}
+
+.accent-text {
+    color: @td_accent;
+}
+
+button.chip-btn {
+    background-image: none;
+    box-shadow: none;
+    background-color: @td_well;
+    border: 1px solid @td_tile_border;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    color: @td_dim;
+    min-height: 0;
+}
+
+button.chip-btn:hover {
+    color: @td_fg;
+}
+
+button.chip-btn.active {
+    background-color: alpha(@td_accent, 0.18);
+    border-color: alpha(@td_accent, 0.45);
+    color: @td_fg;
+}

@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod anim;
 #[cfg(target_os = "linux")]
+mod credits_ui;
+#[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;

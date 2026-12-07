@@ -45,7 +45,9 @@ fn parse_args() -> Result<CliOpts, i32> {
                 return Err(0);
             }
             "-h" | "--help" => {
-                println!("tender-board [--anchor <json>] [--shot <out.png> [overview|ledger]]");
+                println!(
+                    "tender-board [--anchor <json>] [--shot <out.png> [overview|resets|ledger|<service>]]"
+                );
                 return Err(0);
             }
             "--anchor" => {
@@ -132,6 +134,8 @@ fn start_watches(paths: &Paths, tx: Sender<Msg>) {
     let watch_paths: Vec<(PathBuf, bool)> = vec![
         (paths.state_file(), false),
         (paths.ledger_file(), false),
+        (paths.credits_file(), false),
+        (paths.credits_ledger_file(), false),
         (paths.active_dir(), false),
         (paths.batches_dir(), false),
         (paths.config_file(), true),
@@ -216,11 +220,13 @@ pub fn run() -> i32 {
 
         let drawer = Drawer::new(app, tx.clone(), !is_shot);
         if let Some(out) = &shot_out {
-            let tab = match shot_tab.as_deref() {
-                Some("ledger") | Some("log") => Tab::Ledger,
-                _ => Tab::Overview,
+            let (tab, detail) = match shot_tab.as_deref() {
+                Some("ledger") | Some("log") => (Tab::Ledger, None),
+                Some("resets") => (Tab::Resets, None),
+                Some("overview") | None => (Tab::Overview, None),
+                Some(service) => (Tab::Overview, Some(service.to_string())),
             };
-            drawer.shoot(out.clone(), tab, app.clone());
+            drawer.shoot(out.clone(), tab, detail, app.clone());
             return;
         }
 

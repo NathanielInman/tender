@@ -1,6 +1,8 @@
-//! GTK4 Layer-Shell drawer UI for `tender`: Overview and Ledger.
+//! GTK4 Layer-Shell drawer UI for `tender`: Overview, Resets, Ledger and a detail view per
+//! credit service.
 
 use crate::anim::{Motion, Spring};
+use crate::credits_ui::{self, DetailActions, OnKey};
 use crate::linux::find_monitor;
 use crate::stage::Stage;
 use async_channel::Sender;
@@ -17,8 +19,11 @@ use std::time::Duration;
 use tender_core::Ctx;
 use tender_core::antigravity::TranscriptScanner;
 use tender_core::config::Config;
-use tender_core::lamp::{Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm};
-use tender_core::ledger::WalletSummary;
+use tender_core::credits::outage;
+use tender_core::lamp::{
+    Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, outage_line,
+};
+use tender_core::ledger::LedgerEntry;
 use tender_core::models::resolve_model;
 use tender_core::paths::Paths;
 use tender_core::snapshot::Snapshot;
@@ -39,14 +44,16 @@ pub enum Msg {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Overview,
+    Resets,
     Ledger,
 }
 
 impl Tab {
-    const ALL: [Tab; 2] = [Tab::Overview, Tab::Ledger];
+    const ALL: [Tab; 3] = [Tab::Overview, Tab::Resets, Tab::Ledger];
     fn label(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
+            Tab::Resets => "Resets",
             Tab::Ledger => "Ledger",
         }
     }
@@ -68,6 +75,10 @@ pub struct Drawer {
     scanner: RefCell<TranscriptScanner>,
     tab: Cell<Tab>,
     tabs: Vec<(Tab, gtk::Button)>,
+    /// The credit service whose detail view is open, over the current tab.
+    detail: RefCell<Option<String>>,
+    /// Ledger filter: `None` for everything, `nb` for Nano Banana, else a service key.
+    filter: RefCell<Option<String>>,
     lamp: gtk::Label,
     sub: gtk::Label,
     chip: gtk::Label,
@@ -79,7 +90,7 @@ pub struct Drawer {
     shooting: Cell<bool>,
 }
 
-fn label(text: &str, classes: &[&str]) -> gtk::Label {
+pub(crate) fn label(text: &str, classes: &[&str]) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
     l.set_xalign(0.0);
     for c in classes {
@@ -88,7 +99,7 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
     l
 }
 
-fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
+pub(crate) fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
     let l = label(text, classes);
     l.set_wrap(true);
     l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -151,7 +162,7 @@ impl Drawer {
         let lamp = label(SPARK, &["lamp"]);
         lamp.set_valign(gtk::Align::Center);
         let brand = label("TENDER", &["brand"]);
-        let sub = label("Nano Banana fuel & API", &["sub"]);
+        let sub = label("Generation fuel", &["sub"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
         who.set_hexpand(true);
@@ -195,7 +206,7 @@ impl Drawer {
         scroll.set_child(Some(&body));
 
         let foot = label(
-            "1-2 tabs · l lock API · b billing · r refresh · Esc",
+            "1-3 tabs · click a service · r read balances · l lock · Esc",
             &["foot"],
         );
 
@@ -226,6 +237,8 @@ impl Drawer {
             scanner: RefCell::new(TranscriptScanner::default()),
             tab: Cell::new(Tab::Overview),
             tabs,
+            detail: RefCell::new(None),
+            filter: RefCell::new(None),
             lamp,
             sub,
             chip,
@@ -282,7 +295,7 @@ impl Drawer {
                 (|d: &Rc<Self>| d.send_cli(["topup", "25"])) as fn(&Rc<Self>),
             ),
             ("Billing", |d| d.send_cli(["open-billing"])),
-            ("Refresh", |d| d.reload()),
+            ("Read balances", |d| d.send_cli(["credits", "read"])),
         ] {
             self.add_action(&gtk::Button::with_label(text), act);
         }
@@ -314,10 +327,15 @@ impl Drawer {
         match key {
             gdk::Key::Escape => self.hide(),
             gdk::Key::_1 => self.set_tab(Tab::Overview),
-            gdk::Key::_2 => self.set_tab(Tab::Ledger),
+            gdk::Key::_2 => self.set_tab(Tab::Resets),
+            gdk::Key::_3 => self.set_tab(Tab::Ledger),
+            gdk::Key::BackSpace => self.close_detail(),
             gdk::Key::l => self.send_cli(["lock-toggle"]),
             gdk::Key::b => self.send_cli(["open-billing"]),
-            gdk::Key::r => self.reload(),
+            gdk::Key::r => match self.detail.borrow().clone() {
+                Some(key) => self.send_cli(["credits".to_string(), "read".into(), key]),
+                None => self.send_cli(["credits", "read"]),
+            },
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -437,10 +455,40 @@ impl Drawer {
     }
 
     fn set_tab(self: &Rc<Self>, tab: Tab) {
-        if tab != self.tab.get() {
+        let had_detail = self.detail.take().is_some();
+        if tab != self.tab.get() || had_detail {
             self.tab.set(tab);
             self.render();
         }
+    }
+
+    fn close_detail(self: &Rc<Self>) {
+        if self.detail.take().is_some() {
+            self.render();
+        }
+    }
+
+    /// Run `f` after the current event, so a click never rebuilds the widget it landed on.
+    fn later(self: &Rc<Self>, f: impl FnOnce(&Rc<Self>) + 'static) {
+        let w = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(d) = w.upgrade() {
+                f(&d);
+            }
+        });
+    }
+
+    fn open_detail_fn(self: &Rc<Self>) -> OnKey {
+        let w = Rc::downgrade(self);
+        Rc::new(move |key: &str| {
+            let key = key.to_string();
+            if let Some(d) = w.upgrade() {
+                d.later(move |d| {
+                    d.detail.replace(Some(key));
+                    d.render();
+                });
+            }
+        })
     }
 
     fn clear_content(&self) {
@@ -457,12 +505,17 @@ impl Drawer {
         self.lamp.add_css_class(class);
         self.chip.add_css_class(class);
         self.chip.set_text(chip);
-        self.sub.set_text(&format!(
-            "NB2 included + {} Prepay",
-            resolve_model(&cfg.default_model)
-                .map(|m| m.short_name)
-                .unwrap_or("API")
-        ));
+        let services = cfg.credits.len();
+        self.sub.set_text(&if services == 0 {
+            format!(
+                "NB2 included + {} Prepay",
+                resolve_model(&cfg.default_model)
+                    .map(|m| m.short_name)
+                    .unwrap_or("API")
+            )
+        } else {
+            format!("Generation fuel · {} services", services + 1)
+        });
     }
 
     /// Rebuild even if nothing changed.
@@ -479,13 +532,14 @@ impl Drawer {
         });
         let cur_tab = self.tab.get();
         // Everything drawn comes from these, and times are drawn to the minute.
+        let extra = format!("{:?} {:?}", self.detail.borrow(), self.filter.borrow());
         let view = match &loaded {
             Ok((ctx, snap)) => format!(
-                "{cur_tab:?} {} {:?} {snap:?}",
+                "{cur_tab:?} {extra} {} {:?} {snap:?}",
                 now.timestamp() / 60,
                 ctx.cfg
             ),
-            Err(e) => format!("{cur_tab:?} {e:#}"),
+            Err(e) => format!("{cur_tab:?} {extra} {e:#}"),
         };
         if self.shown.borrow().as_ref() == Some(&view) {
             return;
@@ -499,7 +553,8 @@ impl Drawer {
                 b.remove_css_class("active");
             }
         }
-        self.actions.set_visible(cur_tab == Tab::Overview);
+        self.actions
+            .set_visible(cur_tab == Tab::Overview && self.detail.borrow().is_none());
         self.clear_content();
         match loaded {
             Ok((ctx, snap)) => {
@@ -547,14 +602,39 @@ impl Drawer {
         } else if wallet.api_active {
             self.lock_button.add_css_class("warn");
         }
+        let detail = self.detail.borrow().clone();
+        if let Some(key) = detail {
+            if let Some(v) = snap.credits.iter().find(|v| v.key == key) {
+                self.render_detail(v, now);
+                return;
+            }
+            self.detail.take();
+        }
         match self.tab.get() {
             Tab::Overview => self.render_overview(snap, cfg, now),
-            Tab::Ledger => self.render_ledger(wallet),
+            Tab::Resets => {
+                for w in credits_ui::resets(&snap.credits, &snap.agy, now, &self.open_detail_fn()) {
+                    self.content.append(&w);
+                }
+            }
+            Tab::Ledger => self.render_ledger(snap, now),
         }
     }
 
     fn render_banners(&self, snap: &Snapshot, cfg: &Config) {
         let wallet = &snap.wallet;
+        if let Some(o) = outage(&snap.credits, cfg, Utc::now()) {
+            self.content.append(&wrapped(
+                &format!("{}.", outage_line(&o, snap)),
+                &["banner", if o.long { "red" } else { "yellow" }],
+            ));
+        }
+        for p in &snap.credit_problems {
+            self.content.append(&wrapped(
+                &format!("{p}. Credit balances may be wrong; image calls are unaffected."),
+                &["banner", "red"],
+            ));
+        }
         for p in &snap.problems {
             self.content.append(&wrapped(
                 &format!("{p}. Paid calls are refused until then."),
@@ -597,6 +677,10 @@ impl Drawer {
     fn render_overview(self: &Rc<Self>, snap: &Snapshot, cfg: &Config, now: chrono::DateTime<Utc>) {
         let (agy, wallet) = (&snap.agy, &snap.wallet);
         self.render_banners(snap, cfg);
+        if !snap.credits.is_empty() {
+            self.content
+                .append(&label("IMAGES · NANO BANANA", &["section-label"]));
+        }
 
         // Card 1: Antigravity 5h included bucket
         let agy_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -731,86 +815,216 @@ impl Drawer {
         api_sub.append(&api_r);
         api_card.append(&api_sub);
         self.content.append(&api_card);
+        self.render_credit_cards(snap, now);
     }
 
-    fn render_ledger(self: &Rc<Self>, wallet: &WalletSummary) {
+    fn render_credit_cards(self: &Rc<Self>, snap: &Snapshot, now: chrono::DateTime<Utc>) {
+        let on_open = self.open_detail_fn();
+        let mut group = String::new();
+        for v in &snap.credits {
+            if v.group != group {
+                group = v.group.clone();
+                let title = match group.as_str() {
+                    "3d" => "3D MODELS".to_string(),
+                    g => g.to_uppercase(),
+                };
+                self.content.append(&label(&title, &["section-label"]));
+            }
+            self.content
+                .append(&credits_ui::service_card(v, now, &on_open));
+        }
+    }
+
+    fn render_detail(
+        self: &Rc<Self>,
+        v: &tender_core::credits::ServiceView,
+        now: chrono::DateTime<Utc>,
+    ) {
+        let w = Rc::downgrade(self);
+        let back: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(d) = w.upgrade() {
+                d.later(|d| d.close_detail());
+            }
+        });
+        let w = Rc::downgrade(self);
+        let read: Rc<dyn Fn(&str)> = Rc::new(move |key: &str| {
+            if let Some(d) = w.upgrade() {
+                d.send_cli(["credits".to_string(), "read".into(), key.to_string()]);
+            }
+        });
+        let w = Rc::downgrade(self);
+        let open: Rc<dyn Fn(&str)> = Rc::new(move |key: &str| {
+            if let Some(d) = w.upgrade() {
+                d.send_cli(["credits".to_string(), "open".into(), key.to_string()]);
+            }
+        });
+        for widget in credits_ui::detail(v, now, &DetailActions { back, read, open }) {
+            self.content.append(&widget);
+        }
+    }
+
+    fn render_ledger(self: &Rc<Self>, snap: &Snapshot, now: chrono::DateTime<Utc>) {
+        let wallet = &snap.wallet;
+        let filter = self.filter.borrow().clone();
+
+        if !snap.credits.is_empty() {
+            let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let mut options: Vec<(Option<String>, String)> = vec![
+                (None, "All".into()),
+                (Some("nb".into()), "Nano Banana".into()),
+            ];
+            options.extend(
+                snap.credits
+                    .iter()
+                    .map(|v| (Some(v.key.clone()), v.name.clone())),
+            );
+            for (id, text) in options {
+                let b = gtk::Button::with_label(&text);
+                b.add_css_class("chip-btn");
+                b.set_focus_on_click(false);
+                if id == filter {
+                    b.add_css_class("active");
+                }
+                let w = Rc::downgrade(self);
+                b.connect_clicked(move |_| {
+                    if let Some(d) = w.upgrade() {
+                        let id = id.clone();
+                        d.later(move |d| {
+                            d.filter.replace(id);
+                            d.render();
+                        });
+                    }
+                });
+                chips.append(&b);
+            }
+            self.content.append(&chips);
+        }
+
         let sum = gtk::Box::new(gtk::Orientation::Vertical, 4);
         sum.add_css_class("card");
-        sum.append(&label("CYCLE SUMMARY", &["section-label"]));
-        sum.append(&label(
-            &format!(
-                "Today: ${:.4} ({} calls) · Cycle: ${:.4} / ${:.2} ({} calls)",
-                wallet.today_spent_usd,
-                wallet.today_calls,
-                wallet.spent_usd,
-                wallet.deposit_usd,
-                wallet.calls_in_cycle
-            ),
-            &["small"],
-        ));
+        if snap.credits.is_empty() {
+            sum.append(&label("CYCLE SUMMARY", &["section-label"]));
+            sum.append(&label(
+                &format!(
+                    "Today: ${:.4} ({} calls) · Cycle: ${:.4} / ${:.2} ({} calls)",
+                    wallet.today_spent_usd,
+                    wallet.today_calls,
+                    wallet.spent_usd,
+                    wallet.deposit_usd,
+                    wallet.calls_in_cycle
+                ),
+                &["small"],
+            ));
+        } else {
+            sum.append(&label(
+                "THIS CYCLE, IN EACH SERVICE'S OWN UNIT",
+                &["section-label"],
+            ));
+            let grid = gtk::Grid::new();
+            grid.set_column_spacing(8);
+            grid.set_row_spacing(5);
+            let mut rows = vec![(
+                "NB".to_string(),
+                format!("Prepay, {} calls", wallet.calls_in_cycle),
+                format!("${:.2}", wallet.spent_usd),
+            )];
+            for v in &snap.credits {
+                let (since, used) = credits_ui::cycle_use(v);
+                rows.push((v.abbr(), since, used));
+            }
+            for (i, (abbr, what, amount)) in rows.into_iter().enumerate() {
+                let row = i as i32;
+                grid.attach(&label(&abbr, &["abbr"]), 0, row, 1, 1);
+                let w = label(&what, &["small"]);
+                w.set_hexpand(true);
+                grid.attach(&w, 1, row, 1, 1);
+                grid.attach(&label(&amount, &["meter-val"]), 2, row, 1, 1);
+            }
+            sum.append(&grid);
+        }
         self.content.append(&sum);
 
-        self.content.append(&label(
-            &format!(
-                "RECENT API CALLS ({})",
-                wallet.recent.len().min(LEDGER_ROWS)
-            ),
-            &["section-label"],
-        ));
+        enum Row<'a> {
+            Prepay(&'a LedgerEntry),
+            Spend(&'a tender_core::credits::Spend),
+        }
+        let show_nb = filter.as_deref().is_none_or(|f| f == "nb");
+        let mut rows: Vec<(chrono::DateTime<Utc>, Row)> = Vec::new();
+        if show_nb {
+            rows.extend(wallet.recent.iter().map(|e| (e.ts, Row::Prepay(e))));
+        }
+        rows.extend(
+            snap.spends
+                .iter()
+                .filter(|s| filter.as_deref().is_none_or(|f| f == s.service))
+                .map(|s| (s.ts, Row::Spend(s))),
+        );
+        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
 
-        if wallet.recent.is_empty() {
+        if rows.is_empty() {
             let empty = gtk::Box::new(gtk::Orientation::Vertical, 4);
             empty.add_css_class("card");
             empty.append(&wrapped(
-                "No Gemini API calls recorded in this cycle yet. Use `tender gen` when Antigravity is on reset.",
+                if snap.credits.is_empty() {
+                    "No Gemini API calls recorded in this cycle yet. Use `tender gen` when Antigravity is on reset."
+                } else {
+                    "Nothing recorded yet. Paid image calls land here, and credits spent elsewhere once someone runs `tender credits spend`."
+                },
                 &["small", "dim"],
             ));
             self.content.append(&empty);
             return;
         }
 
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 5);
-        for e in wallet.recent.iter().take(LEDGER_ROWS) {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            row.add_css_class("ledger-row");
-
-            let model_short = resolve_model(&e.model)
-                .map(|m| m.short_name)
-                .unwrap_or(e.model.as_str());
-            let when = e.ts.with_timezone(&Local).format("%m-%d %H:%M");
-            let tag = e.tag.as_deref().unwrap_or(&e.image_size);
-
-            let left = label(&format!("{when} · {model_short} · {tag}"), &["small"]);
-            left.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            left.set_hexpand(true);
-
-            let about = if e.estimated { "~" } else { "" };
-            let right_txt = match (e.http_status, &e.error) {
-                (200, None) => format!("{about}${:.4}", e.cost_usd),
-                (200, Some(_)) => format!("no image · {about}${:.4}", e.cost_usd),
-                (0, _) => format!("no answer · {about}${:.4}", e.cost_usd),
-                (code, _) => format!("HTTP {code}"),
-            };
-            let right_cls = if e.http_status == 200 && e.error.is_none() {
-                "frost"
-            } else {
-                "red"
-            };
-            let right = label(&right_txt, &["meter-val", right_cls]);
-
-            row.append(&left);
-            row.append(&right);
-            list.append(&row);
+        let mut day = String::new();
+        let mut list = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        for (ts, row) in rows.into_iter().take(LEDGER_ROWS) {
+            let d = credits_ui::day_label(ts, now);
+            if d != day {
+                if list.first_child().is_some() {
+                    self.content.append(&list);
+                    list = gtk::Box::new(gtk::Orientation::Vertical, 5);
+                }
+                self.content.append(&label(&d, &["section-label"]));
+                day = d;
+            }
+            match row {
+                Row::Prepay(e) => list.append(&prepay_row(e)),
+                Row::Spend(s) => {
+                    let abbr = snap
+                        .credits
+                        .iter()
+                        .find(|v| v.key == s.service)
+                        .map(|v| v.abbr())
+                        .unwrap_or_else(|| {
+                            s.service.chars().take(2).collect::<String>().to_uppercase()
+                        });
+                    list.append(&credits_ui::spend_row(s, &abbr));
+                }
+            }
         }
         self.content.append(&list);
+        if !snap.credits.is_empty() {
+            self.content.append(&wrapped(
+                "Credit rows are written by whoever spent them, with `tender credits spend`.",
+                &["small", "dim"],
+            ));
+        }
     }
 
     /// Headless screenshot capture (`GDK_BACKEND=broadway`) for docs & visual tests.
-    pub fn shoot(self: &Rc<Self>, out: String, tab: Tab, app: gtk::Application) {
+    pub fn shoot(
+        self: &Rc<Self>,
+        out: String,
+        tab: Tab,
+        detail: Option<String>,
+        app: gtk::Application,
+    ) {
         self.shooting.set(true);
         self.tab.set(tab);
+        self.detail.replace(detail);
         let width = self.cfg.borrow().bar.drawer_width.max(368) + 48;
-        self.window.set_default_size(width, 720);
+        self.window.set_default_size(width, 1000);
         self.open(None);
         let d = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(800), move || {
@@ -847,4 +1061,41 @@ impl Drawer {
             });
         });
     }
+}
+
+/// One paid Gemini call as a ledger row.
+fn prepay_row(e: &LedgerEntry) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.add_css_class("ledger-row");
+    let tag_l = label("NB", &["abbr"]);
+    tag_l.set_valign(gtk::Align::Center);
+    row.append(&tag_l);
+
+    let model_short = resolve_model(&e.model)
+        .map(|m| m.short_name)
+        .unwrap_or(e.model.as_str());
+    let when = e.ts.with_timezone(&Local).format("%H:%M");
+    let tag = e.tag.as_deref().unwrap_or(&e.image_size);
+
+    let left = label(&format!("{when} · {model_short} · {tag}"), &["small"]);
+    left.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    left.set_hexpand(true);
+
+    let about = if e.estimated { "~" } else { "" };
+    let right_txt = match (e.http_status, &e.error) {
+        (200, None) => format!("{about}${:.4}", e.cost_usd),
+        (200, Some(_)) => format!("no image · {about}${:.4}", e.cost_usd),
+        (0, _) => format!("no answer · {about}${:.4}", e.cost_usd),
+        (code, _) => format!("HTTP {code}"),
+    };
+    let right_cls = if e.http_status == 200 && e.error.is_none() {
+        "frost"
+    } else {
+        "red"
+    };
+    let right = label(&right_txt, &["meter-val", right_cls]);
+
+    row.append(&left);
+    row.append(&right);
+    row
 }
