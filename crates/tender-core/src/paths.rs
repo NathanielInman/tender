@@ -86,6 +86,16 @@ impl Paths {
         self.state_dir.join("ledger.jsonl")
     }
 
+    /// Credit balances read or reported, and the refills seen between them.
+    pub fn credits_file(&self) -> PathBuf {
+        self.state_dir.join("credits.json")
+    }
+
+    /// Credits spent at other services, as reported with `tender credits spend`.
+    pub fn credits_ledger_file(&self) -> PathBuf {
+        self.state_dir.join("credits-ledger.jsonl")
+    }
+
     pub fn batches_dir(&self) -> PathBuf {
         self.state_dir.join("batches")
     }

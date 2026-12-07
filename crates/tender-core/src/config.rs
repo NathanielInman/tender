@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Larger than any real Prepay balance; keeps sums finite.
@@ -43,6 +44,156 @@ impl Default for ThemeSyncConfig {
     }
 }
 
+/// What one credit costs to use, shown as "about N of these left".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CostConfig {
+    pub label: String,
+    pub credits: u64,
+}
+
+/// One subscription that refills credits every month: `[credits.<key>]` in config.toml.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreditConfig {
+    /// Shown in the drawer. Defaults to a name for the known keys, else the key.
+    pub name: Option<String>,
+    /// How the balance is read: `elevenlabs` and `meshy` read the API through broker, `manual`
+    /// waits for `tender credits set`. Defaults to the key when it is one of those.
+    pub reader: Option<String>,
+    /// Drawer section: `audio`, `3d`, `images`, `video`, `text` or anything else.
+    pub group: Option<String>,
+    pub plan: Option<String>,
+    /// Credits each month. The API's own limit wins when a reading has one.
+    pub allowance: Option<u64>,
+    /// Download credits each month (Suno), when the plan meters downloads separately.
+    pub downloads: Option<u64>,
+    /// Day of the month the credits come back (1-31; past a month's end means its last day).
+    /// Unset means unknown: tender learns it from the first refill it sees.
+    pub reset_day: Option<u8>,
+    /// `HH:MM` on that day.
+    pub reset_time: String,
+    /// `local` or `utc`: the clock `reset_time` is read on.
+    pub reset_tz: String,
+    /// At or below this many credits the service counts as empty (the cheapest useful job).
+    pub empty_below: u64,
+    /// Usage or billing page opened from the drawer.
+    pub url: Option<String>,
+    pub costs: Vec<CostConfig>,
+}
+
+impl Default for CreditConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            reader: None,
+            group: None,
+            plan: None,
+            allowance: None,
+            downloads: None,
+            reset_day: None,
+            reset_time: "00:00".to_string(),
+            reset_tz: "local".to_string(),
+            empty_below: 0,
+            url: None,
+            costs: Vec::new(),
+        }
+    }
+}
+
+pub const READERS: [&str; 3] = ["elevenlabs", "meshy", "manual"];
+
+impl CreditConfig {
+    pub fn reader(&self, key: &str) -> &str {
+        match self.reader.as_deref() {
+            Some(r) => r,
+            None if READERS.contains(&key) => READERS
+                .iter()
+                .find(|r| **r == key)
+                .copied()
+                .unwrap_or("manual"),
+            None => "manual",
+        }
+    }
+
+    pub fn name(&self, key: &str) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
+        match key {
+            "elevenlabs" => "ElevenLabs".into(),
+            "meshy" => "Meshy".into(),
+            "suno" => "Suno".into(),
+            other => {
+                let mut c = other.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn group(&self, key: &str) -> String {
+        if let Some(g) = &self.group {
+            return g.clone();
+        }
+        match key {
+            "elevenlabs" | "suno" => "audio".into(),
+            "meshy" => "3d".into(),
+            _ => "other".into(),
+        }
+    }
+
+    pub fn is_utc(&self) -> bool {
+        self.reset_tz.eq_ignore_ascii_case("utc")
+    }
+
+    /// `reset_time` as hours and minutes. Validated on load.
+    pub fn reset_hm(&self) -> (u32, u32) {
+        parse_hm(&self.reset_time).unwrap_or((0, 0))
+    }
+
+    fn validate(&self, key: &str) -> Result<()> {
+        let at = |what: &str| format!("[credits.{key}] {what}");
+        if !key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            || key.is_empty()
+        {
+            bail!("[credits.{key}]: keys are lower case letters, digits, - and _");
+        }
+        if let Some(r) = &self.reader
+            && !READERS.contains(&r.as_str())
+        {
+            bail!(
+                "{}",
+                at(&format!("reader must be one of {}", READERS.join(", ")))
+            );
+        }
+        if let Some(d) = self.reset_day
+            && !(1..=31).contains(&d)
+        {
+            bail!("{}", at("reset_day must be between 1 and 31"));
+        }
+        if parse_hm(&self.reset_time).is_none() {
+            bail!("{}", at("reset_time must be HH:MM, like \"00:49\""));
+        }
+        if !self.is_utc() && !self.reset_tz.eq_ignore_ascii_case("local") {
+            bail!("{}", at("reset_tz must be \"local\" or \"utc\""));
+        }
+        if self.costs.iter().any(|c| c.credits == 0) {
+            bail!("{}", at("a cost must be at least 1 credit"));
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_hm(raw: &str) -> Option<(u32, u32)> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some((h, m))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -58,6 +209,12 @@ pub struct Config {
     pub antigravity_brain_dirs: Vec<String>,
     pub bar: BarConfig,
     pub theme_sync: ThemeSyncConfig,
+    /// How often `tender bar` reads balances through a broker grant that is already live.
+    /// It never asks for one; 0 turns these reads off.
+    pub credit_read_every_mins: u64,
+    /// An empty service whose refill is further away than this turns the lamp red.
+    pub credit_long_wait_days: u64,
+    pub credits: BTreeMap<String, CreditConfig>,
 }
 
 impl Default for Config {
@@ -75,6 +232,9 @@ impl Default for Config {
             antigravity_brain_dirs: Vec::new(),
             bar: BarConfig::default(),
             theme_sync: ThemeSyncConfig::default(),
+            credit_read_every_mins: 15,
+            credit_long_wait_days: 7,
+            credits: BTreeMap::new(),
         }
     }
 }
@@ -108,6 +268,9 @@ impl Config {
         }
         if self.low_threshold_pct > 100 || self.api_warn_pct > 100 {
             bail!("low_threshold_pct and api_warn_pct must be at most 100");
+        }
+        for (key, c) in &self.credits {
+            c.validate(key)?;
         }
         Ok(())
     }
@@ -154,9 +317,39 @@ mod tests {
             "antigravity_window_hours = 0",
             "api_warn_pct = 250",
             "not toml at all",
+            "[credits.meshy]\nreset_day = 0",
+            "[credits.meshy]\nreset_day = 32",
+            "[credits.meshy]\nreset_time = \"25:00\"",
+            "[credits.meshy]\nreset_tz = \"mars\"",
+            "[credits.meshy]\nreader = \"guess\"",
+            "[credits.meshy]\nreset_dya = 12",
+            "[credits.Meshy]\nreset_day = 12",
         ] {
             std::fs::write(&p, bad).unwrap();
             assert!(Config::load(&p).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn credit_services_read_from_toml() {
+        let dir = TempDir::new("cfg-credits");
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[credits.meshy]\nallowance = 3000\nreset_day = 12\n\n[credits.elevenlabs]\nreset_day = 28\nreset_time = \"00:49\"\nreset_tz = \"utc\"\ncosts = [{ label = \"one-shot\", credits = 11 }]\n\n[credits.suno]\ndownloads = 60\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&p).unwrap();
+        let m = &cfg.credits["meshy"];
+        assert_eq!(m.reset_day, Some(12));
+        assert_eq!(m.reset_hm(), (0, 0));
+        assert_eq!(m.reader("meshy"), "meshy");
+        assert_eq!(m.group("meshy"), "3d");
+        let e = &cfg.credits["elevenlabs"];
+        assert!(e.is_utc());
+        assert_eq!(e.reset_hm(), (0, 49));
+        assert_eq!(e.costs[0].credits, 11);
+        assert_eq!(cfg.credits["suno"].reader("suno"), "manual");
+        assert_eq!(cfg.credits["suno"].name("suno"), "Suno");
     }
 }

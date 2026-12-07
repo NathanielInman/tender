@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod api;
 pub mod batch;
 pub mod config;
+pub mod credits;
 pub mod error;
 pub mod guard;
 pub mod http;
