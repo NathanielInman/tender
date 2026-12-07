@@ -1,6 +1,6 @@
 ---
 name: tender
-description: Generate images with Nano Banana and check Antigravity 5h image quota or Gemini API Prepay spend through the tender CLI. Use whenever generating game art, sprites, icons, tiles, or illustrations, hitting a 429 image quota reset, batching multiple images, or checking Nano Banana quota and API spend.
+description: Generate images with Nano Banana and check Antigravity 5h image quota, Gemini API Prepay spend, or the monthly credits of ElevenLabs, Suno and Meshy (balance and reset day) through the tender CLI. Use whenever generating game art, sprites, icons, tiles, or illustrations, hitting a 429 image quota reset, batching multiple images, checking Nano Banana quota and API spend, or checking or recording ElevenLabs, Suno or Meshy credits.
 ---
 
 # tender
@@ -57,3 +57,12 @@ Each output needs its own path ending in .png, .webp or .jpg, and an existing fi
 - Always pass `--tag <project-or-task>` so every ledger row is attributable.
 - If `tender` fails with `Antigravity Ultra 5h quota still has ...`, use Antigravity's `image-generator` instead (or pass `--allow-paid` only when explicitly appropriate).
 - Unlocking, top-ups, deposits, `tender ledger --repair` and `tender batch discard --force` are Nate's to run. If `tender` fails with `API is locked by tender`, HTTP 402, the local deposit cap, or unreadable records, stop and ask.
+
+## Monthly credits (ElevenLabs, Suno, Meshy)
+
+`tender credits` shows each service's balance, when it refills and how it is spending. Keep it current when you touch one of these services, so Nate's lamp is right:
+
+- **Suno:** after `account-usage`, record it: `tender credits set suno --left <credits_remaining> --limit <monthly_limit> --dl-left <download_credits_remaining> --dl-limit 60 --plan "<plan name>"`. After a generation or download you did not re-check, `tender credits spend suno 10 --what "2 takes, v6-wild" --tag <project>` (`--downloads 1` for a download, with `0` credits).
+- **ElevenLabs and Meshy:** after spending, run `tender credits read elevenlabs` (or `meshy`) in the same hour; the broker grant you just used is still live, so it asks nothing. Without a fresh grant, `tender credits spend <name> <credits> --what ... --tag ...` instead.
+- Never edit `[credits.*]` in Nate's config to match what you saw. When tender prints a suggestion (`set reset_day = 11`), pass it on to Nate.
+
