@@ -679,7 +679,7 @@ pub fn views(
     out
 }
 
-/// What the lamp should say about credits: the worst empty service and how long it waits.
+/// One empty service for the lamp: which meter ran out and how long it waits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outage {
     pub abbr: String,
@@ -690,9 +690,10 @@ pub struct Outage {
     pub long: bool,
 }
 
-pub fn outage(views: &[ServiceView], cfg: &Config, now: DateTime<Utc>) -> Option<Outage> {
+/// Every empty service, the longest wait first.
+pub fn outages(views: &[ServiceView], cfg: &Config, now: DateTime<Utc>) -> Vec<Outage> {
     let long_secs = cfg.credit_long_wait_days as i64 * 86_400;
-    views
+    let mut out: Vec<Outage> = views
         .iter()
         .filter_map(|v| {
             let empty = v.empty?;
@@ -705,7 +706,9 @@ pub fn outage(views: &[ServiceView], cfg: &Config, now: DateTime<Utc>) -> Option
                 long: wait.is_none_or(|w| w > long_secs),
             })
         })
-        .max_by_key(|o| (o.long, o.wait_secs.unwrap_or(i64::MAX)))
+        .collect();
+    out.sort_by_key(|o| std::cmp::Reverse((o.long, o.wait_secs.unwrap_or(i64::MAX))));
+    out
 }
 
 // ---- Reading the APIs ----------------------------------------------------------------------
@@ -1033,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lamp_names_the_longest_wait() {
+    fn outages_list_every_empty_service_longest_wait_first() {
         let mut cfg = Config::default();
         cfg.credits.insert(
             "meshy".into(),
@@ -1052,10 +1055,19 @@ mod tests {
         st.record("suno", s);
         let now = t("2026-12-07T12:00:00Z");
         let vs = views(&cfg, &st, &[], now);
-        let o = outage(&vs, &cfg, now).unwrap();
-        assert_eq!(o.abbr, "SU");
-        assert!(!o.long);
-        assert_eq!(format_wait(o.wait_secs.unwrap()), "5d");
+        let o = outages(&vs, &cfg, now);
+        let got: Vec<(&str, Empty, String)> = o
+            .iter()
+            .map(|o| (o.abbr.as_str(), o.empty, format_wait(o.wait_secs.unwrap())))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("SU", Empty::Downloads, "5d".to_string()),
+                ("ME", Empty::Credits, "4d".to_string()),
+            ]
+        );
+        assert!(o.iter().all(|o| !o.long));
     }
 
     #[test]

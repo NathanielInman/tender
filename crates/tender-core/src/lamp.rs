@@ -4,7 +4,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::credits::{Empty, Outage, format_wait, outage};
+use crate::credits::{Empty, Outage, format_wait, outages};
 use crate::ledger::WalletSummary;
 use crate::snapshot::Snapshot;
 
@@ -68,20 +68,20 @@ impl Level {
 
     pub fn of(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Self {
         let (agy, wallet) = (&snap.agy, &snap.wallet);
-        let out = outage(&snap.credits, cfg, now);
+        let out = outages(&snap.credits, cfg, now);
         if !snap.problems.is_empty() {
             Level::Error
         } else if wallet.is_critical(cfg) {
             Level::ApiCritical
         } else if wallet.api_active {
             Level::ApiActive
-        } else if out.as_ref().is_some_and(|o| o.long) {
+        } else if out.first().is_some_and(|o| o.long) {
             Level::CreditsOut
         } else if agy.on_cooldown {
             Level::Cooldown
         } else if agy.used > 0 && agy.is_low(cfg.low_threshold_pct) {
             Level::Low
-        } else if out.is_some() {
+        } else if !out.is_empty() {
             Level::CreditsWait
         } else if agy.used > 0 {
             Level::Ok
@@ -215,9 +215,9 @@ impl Lamp {
         };
 
         let hints = "L-click drawer · M-click lock/unlock API · R-click billing";
-        let out = outage(&snap.credits, cfg, now);
+        let out = outages(&snap.credits, cfg, now);
         let mut tip = vec!["Tender - generation fuel".to_string()];
-        tip.extend(out.as_ref().map(|o| outage_line(o, snap)));
+        tip.extend(out.iter().map(|o| outage_line(o, snap)));
         tip.extend([agy_tip, api_tip]);
         tip.extend(snap.credits.iter().map(|v| v.summary(now)));
         tip.extend(batch_line(wallet));
@@ -228,11 +228,15 @@ impl Lamp {
 
         let api_amount = format!("API ${:.0}/${:.0}", wallet.spent_usd, wallet.deposit_usd);
         let level = Level::of(snap, cfg, now);
-        let wait = |o: &Option<Outage>| {
-            o.as_ref()
-                .and_then(|o| o.wait_secs)
-                .map(format_wait)
-                .unwrap_or_else(|| "?".into())
+        // Every empty service, longest wait first: `EL 19d · SU 5d · ME 4d`.
+        let empties = || {
+            out.iter()
+                .map(|o| {
+                    let wait = o.wait_secs.map(format_wait).unwrap_or_else(|| "?".into());
+                    format!("{} {wait}", o.abbr)
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
         };
         let text = match level {
             Level::Error => format!("{SPARK} !"),
@@ -242,12 +246,7 @@ impl Lamp {
                 (true, Some(hhmm)) => format!("{api_amount} · {RESET_GLYPH}{hhmm}"),
                 _ => api_amount,
             },
-            Level::CreditsOut => format!(
-                "{SPARK} {} {}",
-                out.as_ref().map(|o| o.abbr.as_str()).unwrap_or("?"),
-                wait(&out)
-            ),
-            Level::CreditsWait => format!("{SPARK} {}", wait(&out)),
+            Level::CreditsOut | Level::CreditsWait => format!("{SPARK} {}", empties()),
             Level::Cooldown => format!(
                 "{SPARK} {RESET_GLYPH}{}",
                 reset_hhmm.as_deref().unwrap_or("?")
@@ -482,7 +481,7 @@ mod tests {
         snap.credits.push(empty_service("Suno", 6));
         let lamp = Lamp::build(&snap, &cfg, Utc::now());
         assert_eq!(lamp.class, "credits-wait");
-        assert!(lamp.text.ends_with("6d"), "{}", lamp.text);
+        assert!(lamp.text.ends_with("SU 6d"), "{}", lamp.text);
         assert!(
             lamp.tooltip.contains("Suno empty until"),
             "{}",
@@ -492,7 +491,9 @@ mod tests {
         snap.credits.push(empty_service("ElevenLabs", 20));
         let lamp = Lamp::build(&snap, &cfg, Utc::now());
         assert_eq!(lamp.class, "credits-out");
-        assert!(lamp.text.ends_with("EL 20d"), "{}", lamp.text);
+        assert!(lamp.text.ends_with("EL 20d · SU 6d"), "{}", lamp.text);
+        assert!(lamp.tooltip.contains("ElevenLabs empty until"));
+        assert!(lamp.tooltip.contains("Suno empty until"));
 
         snap.wallet.api_active = true;
         assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "api-active");

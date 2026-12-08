@@ -19,7 +19,7 @@ use std::time::Duration;
 use tender_core::Ctx;
 use tender_core::antigravity::TranscriptScanner;
 use tender_core::config::Config;
-use tender_core::credits::outage;
+use tender_core::credits::outages;
 use tender_core::lamp::{
     Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, outage_line,
 };
@@ -623,7 +623,7 @@ impl Drawer {
 
     fn render_banners(&self, snap: &Snapshot, cfg: &Config) {
         let wallet = &snap.wallet;
-        if let Some(o) = outage(&snap.credits, cfg, Utc::now()) {
+        for o in outages(&snap.credits, cfg, Utc::now()) {
             self.content.append(&wrapped(
                 &format!("{}.", outage_line(&o, snap)),
                 &["banner", if o.long { "red" } else { "yellow" }],
