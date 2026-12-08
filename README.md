@@ -12,7 +12,7 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 - **Paid images are not thrown away:** An image that can't be written goes to `~/.local/state/tender/recovered/`, an existing file is kept unless you pass `--overwrite`, and a batch stays collectable until every image in it is saved. A submit whose answer got lost is recorded, and `tender batch recover` finds the batch instead of buying it again.
 - **Monthly credits (`tender credits`):** Each `[credits.<name>]` table in `config.toml` is a subscription that refills on a day of the month. ElevenLabs and Meshy balances are read from their APIs through `broker` (`ELEVENLABS_API_KEY`, `MESHY_API_KEY`); others, like Suno, are reported with `tender credits set` by whoever just checked. Tender keeps every reading, spots refills (the balance rose), assumes the allowance is back once a reset passes unread, closes a cycle early when credits come back ahead of `reset_day`, flags a refill that is overdue, and suggests a new `reset_day` after two refills on another day. It never edits the config.
 - **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
-- **Waybar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
+- **Waybar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, or with `notify_mode = "full"` `credits-ready` while one has something left and `credits-spent` once all are, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
 
 ## Commands
 
@@ -79,6 +79,31 @@ reset_day = 12
 
 Where a reset time comes from, in order: the service's API (ElevenLabs reports its next reset), `reset_day`, and, when there is no `reset_day`, the day of the last refill tender saw. `tender bar` never asks broker for a grant: every `credit_read_every_mins` it runs `tender credits read --if-granted`, which reads only the services whose key already has a live grant (someone just used that service), so no window ever pops up. `r` in the drawer, its Read buttons and `tender credits read` ask once for every key they need.
 
+## Lamp modes
+
+`notify_mode` picks what the lamp is for. Either way, paid API trouble (`api-active`, `api-critical`) and `error` still take the lamp first.
+
+```toml
+notify_mode = "full"              # "empty" (the default) or "full"
+notify_exclude = ["antigravity"]  # services the lamp leaves out; the drawer still shows them
+```
+
+**`empty`** warns when something runs out. Each empty service is listed with how long until it refills, the longest wait first. The lamp is red while one waits longer than `credit_long_wait_days`, and yellow when all of them refill sooner.
+
+![Lamp in empty mode: EL 19d · SU 5d · ME 4d in red](docs/img/lamp-empty.png)
+
+**`full`** nudges you to use monthly credits before they reset. It is green while any watched service has something left, listing what is left on each, the one that refills soonest first. Once every watched service is spent it turns gray and shows how long until each comes back.
+
+![Lamp in full mode with credits left: ME 2.1k · SU 41 in green](docs/img/lamp-ready.png)
+
+![Lamp in full mode with everything spent: ME 4d · SU 5d · EL 19d in gray](docs/img/lamp-spent.png)
+
+The drawer gives each ready service a green line:
+
+<img src="docs/img/drawer-full.png" alt="Drawer in full mode" width="412">
+
+What counts as empty, in both modes, is `empty_below` on credits and a download count of 0, narrowed per service by `alert_on`. Suno's song credits always outlast its 60 downloads, so `alert_on = "downloads"` makes the lamp count its downloads (`SU 41` is 41 downloads left). `notify_exclude` takes `antigravity` or any `[credits.<key>]` key. Antigravity's 5-hour window rolls over all day, so in full mode it would keep the lamp green nonstop; leave it out unless you want that.
+
 ## Install
 
 Linux binaries for x86_64 and aarch64 are on the [releases page](https://github.com/NathanielInman/tender/releases). Both need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself:
@@ -101,4 +126,11 @@ install -Dm755 target/release/tender target/release/tender-board -t ~/.local/bin
   "on-click-right": "~/.local/bin/tender open-billing",
   "tooltip": true
 }
+```
+
+The lamp sets one class at a time on `#custom-tender`. For the two full-mode states, in Nord:
+
+```css
+#custom-tender.credits-ready { color: #a3be8c; background: rgba(163, 190, 140, 0.12); }
+#custom-tender.credits-spent { color: #616e88; }
 ```

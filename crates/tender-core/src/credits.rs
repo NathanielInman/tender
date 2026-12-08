@@ -368,6 +368,23 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// A count short enough for the bar, rounded down: `41`, `2.1k`, `121k`, `1.2M`.
+pub fn compact(n: u64) -> String {
+    let short = |n: u64, unit: u64, suffix: &str| {
+        let tenths = n * 10 / unit;
+        if tenths < 100 && !tenths.is_multiple_of(10) {
+            format!("{}.{}{suffix}", tenths / 10, tenths % 10)
+        } else {
+            format!("{}{suffix}", n / unit)
+        }
+    };
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => short(n, 1_000, "k"),
+        _ => short(n, 1_000_000, "M"),
+    }
+}
+
 /// When a reset happens, in local time: `Dec 27 18:49`.
 pub fn format_when(t: DateTime<Utc>) -> String {
     t.with_timezone(&Local).format("%b %-d %H:%M").to_string()
@@ -682,6 +699,7 @@ pub fn views(
 /// One empty service for the lamp: which meter ran out and how long it waits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outage {
+    pub key: String,
     pub abbr: String,
     pub name: String,
     pub empty: Empty,
@@ -690,15 +708,17 @@ pub struct Outage {
     pub long: bool,
 }
 
-/// Every empty service, the longest wait first.
+/// Every empty service the lamp watches, the longest wait first.
 pub fn outages(views: &[ServiceView], cfg: &Config, now: DateTime<Utc>) -> Vec<Outage> {
     let long_secs = cfg.credit_long_wait_days as i64 * 86_400;
     let mut out: Vec<Outage> = views
         .iter()
+        .filter(|v| cfg.watches(&v.key))
         .filter_map(|v| {
             let empty = v.empty?;
             let wait = v.secs_to_reset(now);
             Some(Outage {
+                key: v.key.clone(),
                 abbr: v.abbr(),
                 name: v.name.clone(),
                 empty,
@@ -1024,6 +1044,20 @@ mod tests {
     }
 
     #[test]
+    fn compact_counts_fit_the_bar() {
+        let got: Vec<String> = [0, 41, 999, 1_000, 2_140, 9_999, 10_000, 121_146, 1_250_000]
+            .into_iter()
+            .map(compact)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "0", "41", "999", "1k", "2.1k", "9.9k", "10k", "121k", "1.2M"
+            ]
+        );
+    }
+
+    #[test]
     fn pace_projects_the_balance_at_the_reset() {
         let c = utc_cfg(Some(28), "00:00");
         let svc = state(vec![
@@ -1068,6 +1102,10 @@ mod tests {
             ]
         );
         assert!(o.iter().all(|o| !o.long));
+
+        cfg.notify_exclude = vec!["suno".into()];
+        let left: Vec<String> = outages(&vs, &cfg, now).into_iter().map(|o| o.key).collect();
+        assert_eq!(left, vec!["meshy".to_string()]);
     }
 
     #[test]

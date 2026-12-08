@@ -18,10 +18,10 @@ use std::rc::Rc;
 use std::time::Duration;
 use tender_core::Ctx;
 use tender_core::antigravity::TranscriptScanner;
-use tender_core::config::Config;
+use tender_core::config::{Config, NotifyMode};
 use tender_core::credits::outages;
 use tender_core::lamp::{
-    Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, outage_line,
+    Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, fuel, outage_line,
 };
 use tender_core::ledger::LedgerEntry;
 use tender_core::models::resolve_model;
@@ -583,6 +583,8 @@ impl Drawer {
             Level::ApiActive => "PAID API ACTIVE",
             Level::CreditsOut => "CREDITS OUT",
             Level::CreditsWait => "CREDITS EMPTY",
+            Level::Ready => "CREDITS READY",
+            Level::Spent => "ALL SPENT",
             Level::Locked => "API LOCKED",
             Level::Cooldown => "ON RESET",
             Level::Low => "LOW QUOTA",
@@ -623,11 +625,19 @@ impl Drawer {
 
     fn render_banners(&self, snap: &Snapshot, cfg: &Config) {
         let wallet = &snap.wallet;
-        for o in outages(&snap.credits, cfg, Utc::now()) {
-            self.content.append(&wrapped(
-                &format!("{}.", outage_line(&o, snap)),
-                &["banner", if o.long { "red" } else { "yellow" }],
-            ));
+        if cfg.notify_mode == NotifyMode::Full {
+            // What is ready to use, green; the rest is on the cards.
+            for f in fuel(snap, cfg, Utc::now()).iter().filter(|f| f.ready) {
+                self.content
+                    .append(&wrapped(&format!("{}.", f.line), &["banner", "green"]));
+            }
+        } else {
+            for o in outages(&snap.credits, cfg, Utc::now()) {
+                self.content.append(&wrapped(
+                    &format!("{}.", outage_line(&o, snap)),
+                    &["banner", if o.long { "red" } else { "yellow" }],
+                ));
+            }
         }
         for p in &snap.credit_problems {
             self.content.append(&wrapped(

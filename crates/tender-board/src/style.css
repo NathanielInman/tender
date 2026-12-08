@@ -42,6 +42,10 @@ window.tender {
     color: @td_held;
 }
 
+.lamp.credits-ready {
+    color: @td_ok;
+}
+
 .lamp.locked {
     color: @td_blue;
 }
@@ -86,6 +90,11 @@ window.tender {
 .chip.cooldown {
     background-color: alpha(@td_held, 0.16);
     color: @td_held;
+}
+
+.chip.credits-ready {
+    background-color: alpha(@td_ok, 0.16);
+    color: @td_ok;
 }
 
 .chip.locked {
@@ -296,6 +305,12 @@ button.action.locked {
 
 .small {
     font-size: 11px;
+}
+
+.banner.green {
+    background-color: alpha(@td_ok, 0.12);
+    border-color: alpha(@td_ok, 0.45);
+    color: #dbe8cf;
 }
 
 .banner.yellow {

@@ -3,8 +3,10 @@
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
-use crate::credits::{Empty, Outage, format_wait, outages};
+use crate::config::{ANTIGRAVITY, AlertOn, Config, NotifyMode};
+use crate::credits::{
+    Empty, Freshness, Outage, compact, format_wait, format_when, outages, thousands,
+};
 use crate::ledger::WalletSummary;
 use crate::snapshot::Snapshot;
 
@@ -47,13 +49,17 @@ pub enum Level {
     Low,
     /// A credit service is empty and refills soon.
     CreditsWait,
+    /// `notify_mode = "full"`: a watched service has something left to use.
+    Ready,
+    /// `notify_mode = "full"`: every watched service is spent until its reset.
+    Spent,
     Ok,
     Locked,
     Idle,
 }
 
 impl Level {
-    pub const ALL: [Level; 10] = [
+    pub const ALL: [Level; 12] = [
         Level::Error,
         Level::ApiCritical,
         Level::ApiActive,
@@ -61,6 +67,8 @@ impl Level {
         Level::Cooldown,
         Level::Low,
         Level::CreditsWait,
+        Level::Ready,
+        Level::Spent,
         Level::Ok,
         Level::Locked,
         Level::Idle,
@@ -68,22 +76,36 @@ impl Level {
 
     pub fn of(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Self {
         let (agy, wallet) = (&snap.agy, &snap.wallet);
-        let out = outages(&snap.credits, cfg, now);
         if !snap.problems.is_empty() {
-            Level::Error
+            return Level::Error;
         } else if wallet.is_critical(cfg) {
-            Level::ApiCritical
+            return Level::ApiCritical;
         } else if wallet.api_active {
-            Level::ApiActive
-        } else if out.first().is_some_and(|o| o.long) {
+            return Level::ApiActive;
+        }
+        if cfg.notify_mode == NotifyMode::Full {
+            let fuel = fuel(snap, cfg, now);
+            return if fuel.iter().any(|f| f.ready) {
+                Level::Ready
+            } else if !fuel.is_empty() {
+                Level::Spent
+            } else if wallet.api_locked {
+                Level::Locked
+            } else {
+                Level::Idle
+            };
+        }
+        let out = outages(&snap.credits, cfg, now);
+        let agy_watched = cfg.watches(ANTIGRAVITY);
+        if out.first().is_some_and(|o| o.long) {
             Level::CreditsOut
-        } else if agy.on_cooldown {
+        } else if agy_watched && agy.on_cooldown {
             Level::Cooldown
-        } else if agy.used > 0 && agy.is_low(cfg.low_threshold_pct) {
+        } else if agy_watched && agy.used > 0 && agy.is_low(cfg.low_threshold_pct) {
             Level::Low
         } else if !out.is_empty() {
             Level::CreditsWait
-        } else if agy.used > 0 {
+        } else if agy_watched && agy.used > 0 {
             Level::Ok
         } else if wallet.api_locked {
             Level::Locked
@@ -101,11 +123,117 @@ impl Level {
             Level::Cooldown => "cooldown",
             Level::Low => "low",
             Level::CreditsWait => "credits-wait",
+            Level::Ready => "credits-ready",
+            Level::Spent => "credits-spent",
             Level::Ok => "ok",
             Level::Locked => "locked",
             Level::Idle => "idle",
         }
     }
+}
+
+/// One service `notify_mode = "full"` watches: ready to use, or spent until it comes back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fuel {
+    pub key: String,
+    pub ready: bool,
+    /// Until the credits reset (ready: use them before then) or come back (spent).
+    pub wait_secs: Option<i64>,
+    /// For the bar: what is left when ready (`SU 41`, `ME 2.1k`, `AG ~98`), the wait when spent
+    /// (`SU 5d`).
+    pub tag: String,
+    /// For the tooltip and the drawer.
+    pub line: String,
+}
+
+/// Every service the lamp watches in full mode: Antigravity 5h, then each credit service that
+/// has been read. The ones whose reset comes soonest go first.
+pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
+    let mut out = Vec::new();
+    let agy = &snap.agy;
+    if cfg.watches(ANTIGRAVITY) {
+        let wait = agy.reset_at.map(|r| (r - now).num_seconds().max(0));
+        let at = agy
+            .reset_at
+            .map(|r| {
+                format!(
+                    "{} ({})",
+                    format_local_hhmm(r),
+                    format_duration_hm((r - now).num_seconds())
+                )
+            })
+            .unwrap_or_else(|| "an unknown time".into());
+        out.push(if agy.on_cooldown {
+            Fuel {
+                key: ANTIGRAVITY.into(),
+                ready: false,
+                wait_secs: wait,
+                tag: format!("AG {}", wait.map(format_wait).unwrap_or_else(|| "?".into())),
+                line: format!("Antigravity 5h on reset until {at}"),
+            }
+        } else {
+            Fuel {
+                key: ANTIGRAVITY.into(),
+                ready: true,
+                wait_secs: wait,
+                tag: format!("AG ~{}", agy.remaining),
+                line: format!("Antigravity 5h: ~{} images left", agy.remaining),
+            }
+        });
+    }
+    for v in &snap.credits {
+        if !cfg.watches(&v.key) || v.freshness == Freshness::Unknown {
+            continue;
+        }
+        let wait = v.secs_to_reset(now);
+        let when = match (v.next_reset, wait) {
+            (Some(t), Some(w)) => format!("{} ({})", format_when(t), format_wait(w)),
+            _ => "an unknown day".into(),
+        };
+        let ready = v.empty.is_none();
+        let what = match v.empty {
+            Some(Empty::Downloads) => format!("{} downloads", v.name),
+            _ => v.name.clone(),
+        };
+        let wait_str = wait.map(format_wait).unwrap_or_else(|| "?".into());
+        // What is left on the meter that counts: downloads for `alert_on = "downloads"`.
+        let downloads = cfg
+            .credits
+            .get(&v.key)
+            .is_some_and(|c| c.alert_on == AlertOn::Downloads);
+        let (left, unit) = if downloads {
+            (v.dl_left, "downloads")
+        } else {
+            (v.left, "credits")
+        };
+        out.push(if ready {
+            Fuel {
+                key: v.key.clone(),
+                ready,
+                wait_secs: wait,
+                tag: format!(
+                    "{} {}",
+                    v.abbr(),
+                    left.map(compact).unwrap_or_else(|| "?".into())
+                ),
+                line: format!(
+                    "{}: {} {unit} left, refills in {wait_str}",
+                    v.name,
+                    left.map(thousands).unwrap_or_else(|| "?".into())
+                ),
+            }
+        } else {
+            Fuel {
+                key: v.key.clone(),
+                ready,
+                wait_secs: wait,
+                tag: format!("{} {wait_str}", v.abbr()),
+                line: format!("{what} empty until {when}"),
+            }
+        });
+    }
+    out.sort_by_key(|f| f.wait_secs.unwrap_or(i64::MAX));
+    out
 }
 
 /// What is empty and until when: `Suno downloads empty until Dec 13 08:40 (5d)`.
@@ -215,9 +343,22 @@ impl Lamp {
         };
 
         let hints = "L-click drawer · M-click lock/unlock API · R-click billing";
-        let out = outages(&snap.credits, cfg, now);
+        let full = cfg.notify_mode == NotifyMode::Full;
+        let out = if full {
+            Vec::new()
+        } else {
+            outages(&snap.credits, cfg, now)
+        };
+        let fuel = if full {
+            fuel(snap, cfg, now)
+        } else {
+            Vec::new()
+        };
         let mut tip = vec!["Tender - generation fuel".to_string()];
         tip.extend(out.iter().map(|o| outage_line(o, snap)));
+        // Ready ones first: they are what the green lamp is about.
+        tip.extend(fuel.iter().filter(|f| f.ready).map(|f| f.line.clone()));
+        tip.extend(fuel.iter().filter(|f| !f.ready).map(|f| f.line.clone()));
         tip.extend([agy_tip, api_tip]);
         tip.extend(snap.credits.iter().map(|v| v.summary(now)));
         tip.extend(batch_line(wallet));
@@ -247,6 +388,15 @@ impl Lamp {
                 _ => api_amount,
             },
             Level::CreditsOut | Level::CreditsWait => format!("{SPARK} {}", empties()),
+            Level::Ready | Level::Spent => {
+                let ready = level == Level::Ready;
+                let tags: Vec<&str> = fuel
+                    .iter()
+                    .filter(|f| f.ready == ready)
+                    .map(|f| f.tag.as_str())
+                    .collect();
+                format!("{SPARK} {}", tags.join(" · "))
+            }
             Level::Cooldown => format!(
                 "{SPARK} {RESET_GLYPH}{}",
                 reset_hhmm.as_deref().unwrap_or("?")
@@ -411,6 +561,65 @@ mod tests {
     }
 
     #[test]
+    fn full_mode_is_green_while_anything_is_left_and_gray_once_all_is_spent() {
+        let mut cfg = Config {
+            notify_mode: NotifyMode::Full,
+            notify_exclude: vec![ANTIGRAVITY.into()],
+            ..Default::default()
+        };
+        let mut snap = base();
+        snap.credits.push(empty_service("Meshy", 4));
+        snap.credits.push(full_service("Suno", 5));
+        snap.credits.push(full_service("ElevenLabs", 19));
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.class, "credits-ready");
+        assert!(lamp.text.ends_with("SU 100 · EL 100"), "{}", lamp.text);
+        assert!(
+            lamp.tooltip
+                .contains("Suno: 100 credits left, refills in 5d"),
+            "{}",
+            lamp.tooltip
+        );
+        assert!(
+            lamp.tooltip.contains("Meshy empty until"),
+            "{}",
+            lamp.tooltip
+        );
+
+        snap.credits.retain(|v| v.name == "Meshy");
+        snap.credits.push(empty_service("Suno", 5));
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.class, "credits-spent");
+        assert!(lamp.text.ends_with("ME 4d · SU 5d"), "{}", lamp.text);
+
+        // Antigravity counts unless excluded, and a cooldown makes it spent.
+        cfg.notify_exclude.clear();
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.class, "credits-ready");
+        assert!(lamp.text.ends_with("AG ~107"), "{}", lamp.text);
+        snap.agy.on_cooldown = true;
+        snap.agy.reset_at = Some(Utc::now() + chrono::Duration::hours(3));
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "credits-spent");
+
+        // Paid API trouble still wins.
+        snap.wallet.api_active = true;
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "api-active");
+    }
+
+    #[test]
+    fn an_excluded_service_never_lights_the_lamp() {
+        let mut cfg = Config::default();
+        let mut snap = base();
+        snap.credits.push(empty_service("Suno", 6));
+        snap.agy.used = 107;
+        snap.agy.remaining = 0;
+        snap.agy.on_cooldown = true;
+        cfg.credits.insert("x".into(), Default::default());
+        cfg.notify_exclude = vec![ANTIGRAVITY.into(), "x".into()];
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "idle");
+    }
+
+    #[test]
     fn a_lock_always_shows() {
         let cfg = Config::default();
         for (level, mut snap, _) in all_levels() {
@@ -448,6 +657,14 @@ mod tests {
     }
 
     fn empty_service(name: &str, wait_days: i64) -> crate::credits::ServiceView {
+        service(name, wait_days, 0)
+    }
+
+    fn full_service(name: &str, wait_days: i64) -> crate::credits::ServiceView {
+        service(name, wait_days, 100)
+    }
+
+    fn service(name: &str, wait_days: i64, left: u64) -> crate::credits::ServiceView {
         use crate::config::CreditConfig;
         use crate::credits::{CreditsState, Reading, Source, view};
         let now = Utc::now();
@@ -457,7 +674,7 @@ mod tests {
             Reading {
                 at: now,
                 source: Source::Live,
-                left: 0,
+                left,
                 limit: Some(100),
                 dl_left: None,
                 dl_limit: None,

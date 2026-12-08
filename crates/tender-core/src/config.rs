@@ -52,6 +52,17 @@ pub struct CostConfig {
     pub credits: u64,
 }
 
+/// What lights the lamp: a watched service running out, or one being ready to use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyMode {
+    /// Yellow or red while a watched service is empty, listing each one and its wait.
+    #[default]
+    Empty,
+    /// Green while a watched service has something left, gray once all of them are spent.
+    Full,
+}
+
 /// Which of a service's meters can make it count as empty (and light the lamp).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -240,6 +251,11 @@ pub struct Config {
     pub credit_read_every_mins: u64,
     /// An empty service whose refill is further away than this turns the lamp red.
     pub credit_long_wait_days: u64,
+    /// `empty` (the default) or `full`: see [`NotifyMode`].
+    pub notify_mode: NotifyMode,
+    /// Services the lamp leaves out: `antigravity` or a `[credits.<key>]` key. The drawer still
+    /// shows them.
+    pub notify_exclude: Vec<String>,
     pub credits: BTreeMap<String, CreditConfig>,
 }
 
@@ -260,6 +276,8 @@ impl Default for Config {
             theme_sync: ThemeSyncConfig::default(),
             credit_read_every_mins: 15,
             credit_long_wait_days: 7,
+            notify_mode: NotifyMode::Empty,
+            notify_exclude: Vec::new(),
             credits: BTreeMap::new(),
         }
     }
@@ -298,9 +316,27 @@ impl Config {
         for (key, c) in &self.credits {
             c.validate(key)?;
         }
+        for key in &self.notify_exclude {
+            if key != ANTIGRAVITY && !self.credits.contains_key(key) {
+                let mut known = vec![ANTIGRAVITY.to_string()];
+                known.extend(self.credits.keys().cloned());
+                bail!(
+                    "notify_exclude: no service \"{key}\" (known: {})",
+                    known.join(", ")
+                );
+            }
+        }
         Ok(())
     }
+
+    /// Whether the lamp watches this service (`antigravity` or a credit key).
+    pub fn watches(&self, key: &str) -> bool {
+        !self.notify_exclude.iter().any(|k| k == key)
+    }
 }
+
+/// The key `notify_exclude` uses for the Antigravity 5h quota.
+pub const ANTIGRAVITY: &str = "antigravity";
 
 #[cfg(test)]
 mod tests {
@@ -350,11 +386,29 @@ mod tests {
             "[credits.meshy]\nreader = \"guess\"",
             "[credits.meshy]\nreset_dya = 12",
             "[credits.meshy]\nalert_on = \"never\"",
+            "notify_mode = \"loud\"",
+            "notify_exclude = [\"meshy\"]",
             "[credits.Meshy]\nreset_day = 12",
         ] {
             std::fs::write(&p, bad).unwrap();
             assert!(Config::load(&p).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn notify_mode_and_exclusions_read_from_toml() {
+        let dir = TempDir::new("cfg-notify");
+        let tmp = dir.path().join("config.toml");
+        std::fs::write(
+            &tmp,
+            "notify_mode = \"full\"\nnotify_exclude = [\"antigravity\", \"suno\"]\n\n[credits.suno]\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&tmp).unwrap();
+        assert_eq!(cfg.notify_mode, NotifyMode::Full);
+        assert!(!cfg.watches("antigravity"));
+        assert!(!cfg.watches("suno"));
+        assert!(cfg.watches("meshy"));
     }
 
     #[test]
@@ -379,6 +433,8 @@ mod tests {
         assert_eq!(cfg.credits["suno"].reader("suno"), "manual");
         assert_eq!(cfg.credits["suno"].alert_on, AlertOn::Downloads);
         assert_eq!(e.alert_on, AlertOn::Both);
+        assert_eq!(cfg.notify_mode, NotifyMode::Empty);
+        assert!(cfg.watches("antigravity"));
         assert_eq!(cfg.credits["suno"].name("suno"), "Suno");
     }
 }
