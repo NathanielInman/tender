@@ -62,13 +62,6 @@
     font-weight: bold;
 }
 
-/* look.css pads labels with the class empty (an empty list's message), and a
-   meter's unfilled block has that class too, which made every meter 42 px
-   tall. */
-levelbar.meter block.empty {
-    padding: 0;
-}
-
 /* The lock button says when paid calls are locked or running. */
 .actions button.caution {
     color: @ba_caution;

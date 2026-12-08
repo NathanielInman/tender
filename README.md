@@ -106,7 +106,7 @@ What counts as empty, in both modes, is `empty_below` on credits and a download 
 
 ## Drawer
 
-The drawer looks like every other bar-anchor drawer (Switchyard's palette and a monospace font), whatever Waybar's colors and font are. To restyle it, put GTK CSS in `~/.config/bar-anchor/style.css` for every drawer or in `~/.config/tender/style.css` for this one; both are read when the drawer starts, and redefining an `@ba_` color there (`@define-color ba_accent #81a1c1;`) recolors everything that uses it. Its font can also come from `config.toml`:
+The drawer looks like every other bar-anchor drawer (Switchyard's palette and a monospace font), whatever Waybar's colors and font are. To restyle it, put GTK CSS in `~/.config/bar-anchor/style.css` for every drawer or in `~/.config/tender/style.css` for this one; edits apply to an open drawer as you save, and redefining an `@ba_` color there (`@define-color ba_accent #81a1c1;`) recolors everything that uses it. Its font can also come from `config.toml`:
 
 ```toml
 [theme_sync]
