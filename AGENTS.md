@@ -28,7 +28,7 @@ Check `free -g` has at least 16 GB available, then run under `lowprio`:
 
 ## Isolation
 
-Set `TENDER_CONFIG_DIR`, `TENDER_STATE_DIR`, `TENDER_RUNTIME_DIR`, `TENDER_ANTIGRAVITY_BRAIN_DIR`, `XDG_RUNTIME_DIR` and `XDG_CONFIG_HOME` to test away from the live desktop. Without `XDG_RUNTIME_DIR` a test board tells every live drawer to hide; without `XDG_CONFIG_HOME` it reads the live Waybar style. `TENDER_API_ROOT=http://127.0.0.1:<port>` points API calls at a local fake.
+Set `TENDER_CONFIG_DIR`, `TENDER_STATE_DIR`, `TENDER_RUNTIME_DIR`, `TENDER_ANTIGRAVITY_BRAIN_DIR`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `BAR_ANCHOR_RUNTIME_DIR` to test away from the live desktop. Without `XDG_RUNTIME_DIR` or `BAR_ANCHOR_RUNTIME_DIR` a test board tells every live drawer to hide and shares their mouse binds; without `XDG_CONFIG_HOME` it reads the live Waybar style. `TENDER_API_ROOT=http://127.0.0.1:<port>` points API calls at a local fake.
 
 ## Release
 

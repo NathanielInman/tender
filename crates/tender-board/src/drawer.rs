@@ -32,7 +32,6 @@ pub enum Msg {
     OtherDrawerOpened,
     Control { cmd: String, anchor: Option<Anchor> },
     Refresh,
-    Tick,
     Restyle,
     Notice(String, bool),
 }
@@ -240,6 +239,15 @@ impl Board {
     }
 
     fn connect(self: &Rc<Self>) {
+        // Times on screen count down, and the 5h window and the API hold expire on their own.
+        if !self.shooting.get() {
+            let w = Rc::downgrade(self);
+            self.d.every(Duration::from_secs(2), move || {
+                if let Some(b) = w.upgrade() {
+                    b.render();
+                }
+            });
+        }
         for (tab, b) in &self.tabs {
             let w = Rc::downgrade(self);
             let tab = *tab;
@@ -334,11 +342,6 @@ impl Board {
                     self.render();
                 }
             }
-            Msg::Tick => {
-                if self.d.is_open() && !self.shooting.get() {
-                    self.render();
-                }
-            }
             Msg::Restyle => {
                 let cfg = Config::load(&self.paths.config_file()).unwrap_or_default();
                 crate::theme::apply(&cfg, &self.paths);
@@ -378,6 +381,11 @@ impl Board {
 
     fn hide(&self, why: Close) {
         self.d.close(why);
+    }
+
+    /// Gives the mouse binds back to the compositor and quits.
+    pub fn quit(&self, app: &gtk::Application) {
+        self.d.quit(app);
     }
 
     fn set_tab(self: &Rc<Self>, tab: Tab) {
