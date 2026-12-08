@@ -613,9 +613,9 @@ pub fn view(
 
     let empty = if freshness == Freshness::Unknown {
         None
-    } else if left.is_some_and(|l| l <= c.empty_below) {
+    } else if c.alert_on.credits() && left.is_some_and(|l| l <= c.empty_below) {
         Some(Empty::Credits)
-    } else if dl_left == Some(0) {
+    } else if c.alert_on.downloads() && dl_left == Some(0) {
         Some(Empty::Downloads)
     } else {
         None
@@ -989,6 +989,35 @@ mod tests {
         assert_eq!(v.dl_left, Some(0));
         assert_eq!(v.freshness, Freshness::Reported);
         assert_eq!(v.empty, Some(Empty::Downloads));
+    }
+
+    #[test]
+    fn alert_on_picks_the_meter_that_counts_as_empty() {
+        use crate::config::AlertOn;
+        let mut c = utc_cfg(Some(13), "14:40");
+        c.empty_below = 9;
+        let mut low_credits = reading("2026-12-07T15:00:00Z", 5);
+        low_credits.dl_left = Some(40);
+        let mut no_downloads = reading("2026-12-07T15:00:00Z", 9040);
+        no_downloads.dl_left = Some(0);
+        let empty = |c: &CreditConfig, r: &Reading| {
+            view(
+                "suno",
+                c,
+                Some(&state(vec![r.clone()])),
+                &[],
+                t("2026-12-07T16:00:00Z"),
+            )
+            .empty
+        };
+        assert_eq!(empty(&c, &low_credits), Some(Empty::Credits));
+        assert_eq!(empty(&c, &no_downloads), Some(Empty::Downloads));
+        c.alert_on = AlertOn::Downloads;
+        assert_eq!(empty(&c, &low_credits), None);
+        assert_eq!(empty(&c, &no_downloads), Some(Empty::Downloads));
+        c.alert_on = AlertOn::Credits;
+        assert_eq!(empty(&c, &low_credits), Some(Empty::Credits));
+        assert_eq!(empty(&c, &no_downloads), None);
     }
 
     #[test]

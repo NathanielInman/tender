@@ -52,6 +52,29 @@ pub struct CostConfig {
     pub credits: u64,
 }
 
+/// Which of a service's meters can make it count as empty (and light the lamp).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertOn {
+    /// Credits at or below `empty_below`, or no downloads left.
+    #[default]
+    Both,
+    /// Only credits at or below `empty_below`.
+    Credits,
+    /// Only no downloads left (Suno, whose song credits always outlast its downloads).
+    Downloads,
+}
+
+impl AlertOn {
+    pub fn credits(self) -> bool {
+        matches!(self, AlertOn::Both | AlertOn::Credits)
+    }
+
+    pub fn downloads(self) -> bool {
+        matches!(self, AlertOn::Both | AlertOn::Downloads)
+    }
+}
+
 /// One subscription that refills credits every month: `[credits.<key>]` in config.toml.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,6 +100,8 @@ pub struct CreditConfig {
     pub reset_tz: String,
     /// At or below this many credits the service counts as empty (the cheapest useful job).
     pub empty_below: u64,
+    /// `both`, `credits` or `downloads`: which meter running out counts as empty.
+    pub alert_on: AlertOn,
     /// Usage or billing page opened from the drawer.
     pub url: Option<String>,
     pub costs: Vec<CostConfig>,
@@ -95,6 +120,7 @@ impl Default for CreditConfig {
             reset_time: "00:00".to_string(),
             reset_tz: "local".to_string(),
             empty_below: 0,
+            alert_on: AlertOn::Both,
             url: None,
             costs: Vec::new(),
         }
@@ -323,6 +349,7 @@ mod tests {
             "[credits.meshy]\nreset_tz = \"mars\"",
             "[credits.meshy]\nreader = \"guess\"",
             "[credits.meshy]\nreset_dya = 12",
+            "[credits.meshy]\nalert_on = \"never\"",
             "[credits.Meshy]\nreset_day = 12",
         ] {
             std::fs::write(&p, bad).unwrap();
@@ -336,7 +363,7 @@ mod tests {
         let p = dir.path().join("config.toml");
         std::fs::write(
             &p,
-            "[credits.meshy]\nallowance = 3000\nreset_day = 12\n\n[credits.elevenlabs]\nreset_day = 28\nreset_time = \"00:49\"\nreset_tz = \"utc\"\ncosts = [{ label = \"one-shot\", credits = 11 }]\n\n[credits.suno]\ndownloads = 60\n",
+            "[credits.meshy]\nallowance = 3000\nreset_day = 12\n\n[credits.elevenlabs]\nreset_day = 28\nreset_time = \"00:49\"\nreset_tz = \"utc\"\ncosts = [{ label = \"one-shot\", credits = 11 }]\n\n[credits.suno]\ndownloads = 60\nalert_on = \"downloads\"\n",
         )
         .unwrap();
         let cfg = Config::load(&p).unwrap();
@@ -350,6 +377,8 @@ mod tests {
         assert_eq!(e.reset_hm(), (0, 49));
         assert_eq!(e.costs[0].credits, 11);
         assert_eq!(cfg.credits["suno"].reader("suno"), "manual");
+        assert_eq!(cfg.credits["suno"].alert_on, AlertOn::Downloads);
+        assert_eq!(e.alert_on, AlertOn::Both);
         assert_eq!(cfg.credits["suno"].name("suno"), "Suno");
     }
 }

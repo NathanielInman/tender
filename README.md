@@ -70,6 +70,7 @@ costs = [{ label = "one-shot", credits = 11 }, { label = "30 s bed", credits = 3
 allowance = 10000
 downloads = 60
 reset_day = 13
+alert_on = "downloads"        # "both" (default), "credits" or "downloads": the meter that counts as empty
 
 [credits.meshy]               # reader "meshy"
 allowance = 3000
