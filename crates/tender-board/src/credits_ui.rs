@@ -600,8 +600,9 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     of.set_valign(gtk::Align::End);
     of.set_hexpand(true);
     row.append(&of);
+    // The headline is the credit balance: an empty downloads meter shows on its own row.
     let (verdict, cls) = match (v.empty, v.projected_at_reset) {
-        (Some(_), _) => ("empty", "yellow-text"),
+        (Some(Empty::Credits), _) => ("empty", "yellow-text"),
         (None, Some(p)) if p < 0 => ("runs out first", "yellow-text"),
         (None, Some(_)) => ("lasts the cycle", "green-text"),
         _ => ("", "dim"),
