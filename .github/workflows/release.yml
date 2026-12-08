@@ -1,5 +1,9 @@
 name: Release
 
+# bar-anchor's release, which every drawer app shares: it checks the tag is
+# the workspace version, builds and tests each Linux target, packs
+# tender-<target>.tar.gz with the binaries, README.md and LICENSE, and
+# publishes them with SHA256SUMS and docs/releases/<version>.md as the notes.
 on:
   push:
     tags: ["v*"]
@@ -7,64 +11,13 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
-
 jobs:
-  build:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: The tag matches the version
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
-      - name: Test
-        run: cargo test --workspace --locked
-      - name: Build
-        run: cargo build --workspace --release --locked
-      - name: Package
-        run: |
-          mkdir dist
-          cp target/release/tender target/release/tender-board README.md LICENSE dist/
-          tar -czf "tender-${{ matrix.target }}.tar.gz" -C dist .
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tender-${{ matrix.target }}
-          path: tender-*.tar.gz
-
   release:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    uses: NathanielInman/bar-anchor/.github/workflows/release.yml@v0.4.0
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          (cd artifacts && sha256sum tender-* > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
-            --title "Tender ${GITHUB_REF_NAME#v}" \
-            --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md" \
-            --verify-tag
+    with:
+      name: tender
+      bins: tender tender-board
+      notes-file: docs/releases/{version}.md
+      test: true

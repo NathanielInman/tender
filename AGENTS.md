@@ -32,10 +32,10 @@ Set `TENDER_CONFIG_DIR`, `TENDER_STATE_DIR`, `TENDER_RUNTIME_DIR`, `TENDER_ANTIG
 
 ## Release
 
-Bump `version` in `Cargo.toml`, write `docs/releases/<version>.md`, push, then push tag `v<version>`: CI builds the binaries and publishes the GitHub release.
+Bump `version` in `Cargo.toml`, write `docs/releases/<version>.md`, push, then push tag `v<version>`: `.github/workflows/release.yml` calls bar-anchor's shared release workflow, which builds the binaries and publishes the GitHub release. CI builds gtk4-layer-shell with bar-anchor's `gtk4-layer-shell` action.
 
 ## Notes
 
 - Commits are conventional, atomic, with no `Co-Authored-By` trailer.
 - Never use em dashes or en dashes anywhere in prose, docs, or comments.
-- Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`.
+- Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. It is a verbatim copy of bar-anchor's `tools/pre-push`: change it there and copy it over.

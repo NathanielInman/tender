@@ -24,7 +24,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
 
 jobs:
   test:
@@ -41,7 +40,7 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
+        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.0
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
