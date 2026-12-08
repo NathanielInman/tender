@@ -139,9 +139,9 @@ pub struct Fuel {
     pub ready: bool,
     /// Until the credits reset (ready: use them before then) or come back (spent).
     pub wait_secs: Option<i64>,
-    /// For the bar: what is left when ready (`SU 41`, `ME 2.1k`, `AG ~98`), the wait when spent
-    /// (`SU 5d`).
-    pub tag: String,
+    /// For the bar while ready: left out of the allowance, like the API's `$16/$100`
+    /// (`SU 41/60`, `ME 2.1k/3k`, `AG ~98/107`).
+    pub tag: Option<String>,
     /// For the tooltip and the drawer.
     pub line: String,
 }
@@ -168,7 +168,7 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
                 key: ANTIGRAVITY.into(),
                 ready: false,
                 wait_secs: wait,
-                tag: format!("AG {}", wait.map(format_wait).unwrap_or_else(|| "?".into())),
+                tag: None,
                 line: format!("Antigravity 5h on reset until {at}"),
             }
         } else {
@@ -176,7 +176,7 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
                 key: ANTIGRAVITY.into(),
                 ready: true,
                 wait_secs: wait,
-                tag: format!("AG ~{}", agy.remaining),
+                tag: Some(format!("AG ~{}/{}", agy.remaining, agy.estimated_cap)),
                 line: format!("Antigravity 5h: ~{} images left", agy.remaining),
             }
         });
@@ -201,21 +201,24 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
             .credits
             .get(&v.key)
             .is_some_and(|c| c.alert_on == AlertOn::Downloads);
-        let (left, unit) = if downloads {
-            (v.dl_left, "downloads")
+        let (left, limit, unit) = if downloads {
+            (v.dl_left, v.dl_limit, "downloads")
         } else {
-            (v.left, "credits")
+            (v.left, v.limit, "credits")
         };
         out.push(if ready {
             Fuel {
                 key: v.key.clone(),
                 ready,
                 wait_secs: wait,
-                tag: format!(
-                    "{} {}",
+                tag: Some(format!(
+                    "{} {}{}",
                     v.abbr(),
-                    left.map(compact).unwrap_or_else(|| "?".into())
-                ),
+                    left.map(compact).unwrap_or_else(|| "?".into()),
+                    limit
+                        .map(|m| format!("/{}", compact(m)))
+                        .unwrap_or_default()
+                )),
                 line: format!(
                     "{}: {} {unit} left, refills in {wait_str}",
                     v.name,
@@ -227,7 +230,7 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
                 key: v.key.clone(),
                 ready,
                 wait_secs: wait,
-                tag: format!("{} {wait_str}", v.abbr()),
+                tag: None,
                 line: format!("{what} empty until {when}"),
             }
         });
@@ -388,15 +391,13 @@ impl Lamp {
                 _ => api_amount,
             },
             Level::CreditsOut | Level::CreditsWait => format!("{SPARK} {}", empties()),
-            Level::Ready | Level::Spent => {
-                let ready = level == Level::Ready;
-                let tags: Vec<&str> = fuel
-                    .iter()
-                    .filter(|f| f.ready == ready)
-                    .map(|f| f.tag.as_str())
-                    .collect();
-                format!("{SPARK} {}", tags.join(" · "))
-            }
+            // Like the paid API pill: what is left, no spark. Spent is the bare spark.
+            Level::Ready => fuel
+                .iter()
+                .filter_map(|f| f.tag.as_deref())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            Level::Spent => SPARK.to_string(),
             Level::Cooldown => format!(
                 "{SPARK} {RESET_GLYPH}{}",
                 reset_hhmm.as_deref().unwrap_or("?")
@@ -573,7 +574,7 @@ mod tests {
         snap.credits.push(full_service("ElevenLabs", 19));
         let lamp = Lamp::build(&snap, &cfg, Utc::now());
         assert_eq!(lamp.class, "credits-ready");
-        assert!(lamp.text.ends_with("SU 100 · EL 100"), "{}", lamp.text);
+        assert_eq!(lamp.text, "SU 100/100 · EL 100/100");
         assert!(
             lamp.tooltip
                 .contains("Suno: 100 credits left, refills in 5d"),
@@ -590,13 +591,13 @@ mod tests {
         snap.credits.push(empty_service("Suno", 5));
         let lamp = Lamp::build(&snap, &cfg, Utc::now());
         assert_eq!(lamp.class, "credits-spent");
-        assert!(lamp.text.ends_with("ME 4d · SU 5d"), "{}", lamp.text);
+        assert_eq!(lamp.text, SPARK);
 
         // Antigravity counts unless excluded, and a cooldown makes it spent.
         cfg.notify_exclude.clear();
         let lamp = Lamp::build(&snap, &cfg, Utc::now());
         assert_eq!(lamp.class, "credits-ready");
-        assert!(lamp.text.ends_with("AG ~107"), "{}", lamp.text);
+        assert_eq!(lamp.text, "AG ~107/107");
         snap.agy.on_cooldown = true;
         snap.agy.reset_at = Some(Utc::now() + chrono::Duration::hours(3));
         assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "credits-spent");

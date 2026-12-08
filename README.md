@@ -92,17 +92,17 @@ notify_exclude = ["antigravity"]  # services the lamp leaves out; the drawer sti
 
 ![Lamp in empty mode: EL 19d · SU 5d · ME 4d in red](docs/img/lamp-empty.png)
 
-**`full`** nudges you to use monthly credits before they reset. It is green while any watched service has something left, listing what is left on each, the one that refills soonest first. Once every watched service is spent it turns gray and shows how long until each comes back.
+**`full`** nudges you to use monthly credits before they reset. While every watched service is spent or on cooldown the lamp is the dim spark alone. Once one has something left, the spark gives way to a green pill, styled like the paid API one, listing what is left of each allowance (`SU 41/60`, the way the API pill shows `$16/$100`), the one that refills soonest first. The tooltip says when each refills.
 
-![Lamp in full mode with credits left: ME 2.1k · SU 41 in green](docs/img/lamp-ready.png)
+![Lamp in full mode with everything spent: the dim spark](docs/img/lamp-spent.png)
 
-![Lamp in full mode with everything spent: ME 4d · SU 5d · EL 19d in gray](docs/img/lamp-spent.png)
+![Lamp in full mode with credits left: ME 2.1k/3k · SU 41/60 in a green pill](docs/img/lamp-ready.png)
 
 The drawer gives each ready service a green line:
 
 <img src="docs/img/drawer-full.png" alt="Drawer in full mode" width="412">
 
-What counts as empty, in both modes, is `empty_below` on credits and a download count of 0, narrowed per service by `alert_on`. Suno's song credits always outlast its 60 downloads, so `alert_on = "downloads"` makes the lamp count its downloads (`SU 41` is 41 downloads left). `notify_exclude` takes `antigravity` or any `[credits.<key>]` key. Antigravity's 5-hour window rolls over all day, so in full mode it would keep the lamp green nonstop; leave it out unless you want that.
+What counts as empty, in both modes, is `empty_below` on credits and a download count of 0, narrowed per service by `alert_on`. Suno's song credits always outlast its 60 downloads, so `alert_on = "downloads"` makes the lamp count its downloads (`SU 41/60` is 41 of 60 downloads left). `notify_exclude` takes `antigravity` or any `[credits.<key>]` key. Antigravity's 5-hour window rolls over all day, so in full mode it would keep the lamp green nonstop; leave it out unless you want that.
 
 ## Install
 
@@ -131,6 +131,11 @@ install -Dm755 target/release/tender target/release/tender-board -t ~/.local/bin
 The lamp sets one class at a time on `#custom-tender`. For the two full-mode states, in Nord:
 
 ```css
-#custom-tender.credits-ready { color: #a3be8c; background: rgba(163, 190, 140, 0.12); }
+#custom-tender.credits-ready {
+  color: #a3be8c;
+  background: rgba(163, 190, 140, 0.18);
+  border: 1px solid rgba(163, 190, 140, 0.58);
+  font-weight: 700;
+}
 #custom-tender.credits-spent { color: #616e88; }
 ```
