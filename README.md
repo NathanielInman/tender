@@ -104,6 +104,15 @@ The drawer gives each ready service a green line:
 
 What counts as empty, in both modes, is `empty_below` on credits and a download count of 0, narrowed per service by `alert_on`. Suno's song credits always outlast its 60 downloads, so `alert_on = "downloads"` makes the lamp count its downloads (`SU 41/60` is 41 of 60 downloads left). `notify_exclude` takes `antigravity` or any `[credits.<key>]` key. Antigravity's 5-hour window rolls over all day, so in full mode it would keep the lamp green nonstop; leave it out unless you want that.
 
+## Drawer
+
+The drawer looks like every other bar-anchor drawer (Switchyard's palette and a monospace font), whatever Waybar's colors and font are. To restyle it, put GTK CSS in `~/.config/bar-anchor/style.css` for every drawer or in `~/.config/tender/style.css` for this one; both are read when the drawer starts, and redefining an `@ba_` color there (`@define-color ba_accent #81a1c1;`) recolors everything that uses it. Its font can also come from `config.toml`:
+
+```toml
+[theme_sync]
+font = "Iosevka"   # unset keeps the shared drawer font
+```
+
 ## Install
 
 Linux binaries for x86_64 and aarch64 are on the [releases page](https://github.com/NathanielInman/tender/releases). Both need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself:

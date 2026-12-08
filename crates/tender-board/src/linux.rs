@@ -12,9 +12,7 @@ use serde::Deserialize;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
-use tender_core::config::Config;
 use tender_core::paths::Paths;
-use tender_core::waybar;
 
 /// One line on the control socket: `{"cmd":"toggle","anchor":...}`.
 #[derive(Deserialize)]
@@ -88,8 +86,8 @@ fn parse_args() -> Result<CliOpts, i32> {
     Ok(opts)
 }
 
-/// Refreshes the drawer when tender's files change, and reloads its look when the config or a
-/// stylesheet does. Keep what it returns.
+/// Refreshes the drawer when tender's files change, and reloads its font when the config does.
+/// Keep what it returns.
 fn watch(paths: &Paths, tx: &Sender<Msg>) -> Vec<gio::FileMonitor> {
     let send = |msg: fn() -> Msg| {
         let tx = tx.clone();
@@ -107,11 +105,7 @@ fn watch(paths: &Paths, tx: &Sender<Msg>) -> Vec<gio::FileMonitor> {
         send(|| Msg::Refresh),
     );
     monitors.extend(boot::watch_files(
-        [
-            paths.config_file(),
-            paths.style_file(),
-            waybar::style_path(),
-        ],
+        [paths.config_file()],
         send(|| Msg::Restyle),
     ));
     for dir in [paths.active_dir(), paths.batches_dir()] {
@@ -175,9 +169,6 @@ pub fn run() -> i32 {
     let app = boot::application("io.github.nathanielinman.Tender");
     let (tx, rx) = async_channel::unbounded::<Msg>();
     boot::on_activate_once(&app, move |app| {
-        let cfg = Config::load(&paths.config_file()).unwrap_or_default();
-        crate::theme::apply(&cfg, &paths);
-
         let board = Board::new(app, tx.clone(), is_shot);
         boot::on_terminate({
             let (board, app) = (board.clone(), app.clone());

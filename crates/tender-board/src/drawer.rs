@@ -5,6 +5,8 @@ use crate::credits_ui::{self, DetailActions, OnKey};
 use async_channel::Sender;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
+use bar_anchor::look;
+use bar_anchor::widgets::{Status, set_status};
 use chrono::{Local, Utc};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -27,6 +29,9 @@ use tender_core::snapshot::Snapshot;
 const DRAWER_MAX_HEIGHT: f64 = 0.80;
 const DRAWER_GAP: f64 = 8.0;
 const LEDGER_ROWS: usize = 12;
+
+/// Tender's own widgets; the rest is the look every drawer shares.
+const APP_CSS: &str = include_str!("style.css");
 
 pub enum Msg {
     OtherDrawerOpened,
@@ -137,7 +142,7 @@ impl Board {
         let paths = Paths::from_env();
         let cfg = Config::load(&paths.config_file()).unwrap_or_default();
 
-        let lamp = label(SPARK, &["lamp"]);
+        let lamp = label(SPARK, &["lamp", "idle"]);
         lamp.set_valign(gtk::Align::Center);
         let brand = label("TENDER", &["brand"]);
         let sub = label("Generation fuel", &["sub"]);
@@ -146,10 +151,11 @@ impl Board {
         who.set_hexpand(true);
         who.append(&brand);
         who.append(&sub);
-        let chip = label("IDLE", &["chip"]);
+        let chip = label("IDLE", &["chip", "idle"]);
         chip.set_valign(gtk::Align::Center);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        header.add_css_class("header");
         header.append(&lamp);
         header.append(&who);
         header.append(&chip);
@@ -176,7 +182,7 @@ impl Board {
         scroll.set_propagate_natural_height(true);
         // The buttons live outside what a refresh rebuilds, so a press held across one still lands.
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        actions.set_homogeneous(true);
+        actions.add_css_class("actions");
         let lock_button = gtk::Button::with_label("Lock API");
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.append(&content);
@@ -185,7 +191,7 @@ impl Board {
 
         let foot = label(
             "1-3 tabs · click a service · r read balances · l lock · Esc",
-            &["foot"],
+            &["footer"],
         );
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -211,7 +217,8 @@ impl Board {
                 ..defaults
             },
         );
-        d.window().add_css_class("tender");
+        look::install(d.window(), "tender", APP_CSS, Some(paths.style_file()));
+        look::set_font(cfg.theme_sync.font.as_deref());
 
         let board = Rc::new(Self {
             d,
@@ -282,8 +289,9 @@ impl Board {
     }
 
     fn add_action(self: &Rc<Self>, button: &gtk::Button, act: fn(&Rc<Self>)) {
-        button.add_css_class("action");
         button.set_focus_on_click(false);
+        // Sharing the row by length, not evenly: four equal monospace buttons are wider than the panel.
+        button.set_hexpand(true);
         let w = Rc::downgrade(self);
         button.connect_clicked(move |_| {
             if let Some(d) = w.upgrade() {
@@ -344,7 +352,7 @@ impl Board {
             }
             Msg::Restyle => {
                 let cfg = Config::load(&self.paths.config_file()).unwrap_or_default();
-                crate::theme::apply(&cfg, &self.paths);
+                look::set_font(cfg.theme_sync.font.as_deref());
                 if self.d.is_open() {
                     self.reload();
                 }
@@ -359,9 +367,9 @@ impl Board {
         }
         self.notice.set_text(text);
         if is_bad {
-            self.notice.add_css_class("bad");
+            self.notice.add_css_class("error");
         } else {
-            self.notice.remove_css_class("bad");
+            self.notice.remove_css_class("error");
         }
         self.notice.set_visible(!text.is_empty());
         let w = Rc::downgrade(self);
@@ -432,12 +440,9 @@ impl Board {
     }
 
     fn update_header(&self, class: &str, chip: &str, cfg: &Config) {
-        for level in Level::ALL {
-            self.lamp.remove_css_class(level.class());
-            self.chip.remove_css_class(level.class());
-        }
-        self.lamp.add_css_class(class);
-        self.chip.add_css_class(class);
+        let status = status_of(class);
+        set_status(&self.lamp, status);
+        set_status(&self.chip, status);
         self.chip.set_text(chip);
         let services = cfg.credits.len();
         self.sub.set_text(&if services == 0 {
@@ -501,7 +506,7 @@ impl Board {
                     &format!(
                         "{e:#}. Paid calls are refused until this is fixed. Run `tender doctor`."
                     ),
-                    &["banner", "red"],
+                    &["banner", "stop"],
                 ));
             }
         }
@@ -531,12 +536,12 @@ impl Board {
         } else {
             "Lock API"
         });
-        self.lock_button.remove_css_class("locked");
-        self.lock_button.remove_css_class("warn");
+        self.lock_button.remove_css_class("violet");
+        self.lock_button.remove_css_class("caution");
         if wallet.api_locked {
-            self.lock_button.add_css_class("locked");
+            self.lock_button.add_css_class("violet");
         } else if wallet.api_active {
-            self.lock_button.add_css_class("warn");
+            self.lock_button.add_css_class("caution");
         }
         let detail = self.detail.borrow().clone();
         if let Some(key) = detail {
@@ -563,26 +568,26 @@ impl Board {
             // What is ready to use, green; the rest is on the cards.
             for f in fuel(snap, cfg, Utc::now()).iter().filter(|f| f.ready) {
                 self.content
-                    .append(&wrapped(&format!("{}.", f.line), &["banner", "green"]));
+                    .append(&wrapped(&format!("{}.", f.line), &["banner", "go"]));
             }
         } else {
             for o in outages(&snap.credits, cfg, Utc::now()) {
                 self.content.append(&wrapped(
                     &format!("{}.", outage_line(&o, snap)),
-                    &["banner", if o.long { "red" } else { "yellow" }],
+                    &["banner", if o.long { "stop" } else { "caution" }],
                 ));
             }
         }
         for p in &snap.credit_problems {
             self.content.append(&wrapped(
                 &format!("{p}. Credit balances may be wrong; image calls are unaffected."),
-                &["banner", "red"],
+                &["banner", "stop"],
             ));
         }
         for p in &snap.problems {
             self.content.append(&wrapped(
                 &format!("{p}. Paid calls are refused until then."),
-                &["banner", "red"],
+                &["banner", "stop"],
             ));
         }
         if wallet.api_locked {
@@ -594,7 +599,7 @@ impl Board {
         if wallet.exhausted_402 {
             self.content.append(&wrapped(
                 "Gemini API Prepay balance hit $0 (HTTP 402). Add credits in AI Studio, then click +$25 or run `tender topup`.",
-                &["banner", "red"],
+                &["banner", "stop"],
             ));
         } else if wallet.is_critical(cfg) {
             self.content.append(&wrapped(
@@ -602,7 +607,7 @@ impl Board {
                     "Gemini API Prepay is {:.0}% saturated (${:.2} left). tender stops paid calls at the deposit.",
                     wallet.saturation_pct, wallet.remaining_usd
                 ),
-                &["banner", "red"],
+                &["banner", "stop"],
             ));
         } else if wallet.api_active {
             self.content.append(&wrapped(
@@ -610,7 +615,7 @@ impl Board {
                     "Paid Gemini API active ({}): ${:.2} of ${:.2} Prepay spent.",
                     cfg.default_model, wallet.spent_usd, wallet.deposit_usd
                 ),
-                &["banner", "orange"],
+                &["banner", "caution"],
             ));
         }
         if let Some(line) = batch_line(wallet) {
@@ -623,12 +628,12 @@ impl Board {
         self.render_banners(snap, cfg);
         if !snap.credits.is_empty() {
             self.content
-                .append(&label("IMAGES · NANO BANANA", &["section-label"]));
+                .append(&label("IMAGES · NANO BANANA", &["section"]));
         }
 
         // Card 1: Antigravity 5h included bucket
         let agy_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        agy_card.add_css_class("card");
+        agy_card.add_css_class("tile");
 
         let agy_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let agy_title = label("Antigravity 5h (NB2 included)", &["meter-title"]);
@@ -639,11 +644,11 @@ impl Board {
             format!("~{} / ~{} left", agy.remaining, agy.estimated_cap)
         };
         let agy_color = if agy.on_cooldown {
-            "yellow"
+            "caution"
         } else if agy.used == 0 {
             "dim"
         } else if agy.is_low(cfg.low_threshold_pct) {
-            "yellow"
+            "caution"
         } else {
             "frost"
         };
@@ -659,10 +664,10 @@ impl Board {
             (agy.remaining as f64 / agy.estimated_cap as f64).clamp(0.0, 1.0)
         };
         agy_bar.set_fraction(agy_frac);
-        if agy_color == "yellow" {
-            agy_bar.add_css_class("yellow");
+        if agy_color == "caution" {
+            agy_bar.add_css_class("caution");
         } else if agy_color == "dim" {
-            agy_bar.add_css_class("dim");
+            agy_bar.add_css_class("idle");
         }
         agy_card.append(&agy_bar);
 
@@ -701,7 +706,7 @@ impl Board {
 
         // Card 2: Gemini API Prepay Saturation
         let api_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        api_card.add_css_class("card");
+        api_card.add_css_class("tile");
 
         let spec = resolve_model(&cfg.default_model).ok();
         let short_m = spec.map(|m| m.short_name).unwrap_or("API");
@@ -710,22 +715,15 @@ impl Board {
         let api_title = label(&format!("Gemini API Prepay ({short_m})"), &["meter-title"]);
         api_title.set_hexpand(true);
         let api_color = if wallet.is_critical(cfg) {
-            "red"
+            "stop"
         } else if wallet.api_active {
-            "orange"
+            "caution"
         } else {
-            "blue"
+            "frost"
         };
         let api_val = label(
             &format!("${:.2} / ${:.0}", wallet.spent_usd, wallet.deposit_usd),
-            &[
-                "meter-val",
-                if api_color == "blue" {
-                    "frost"
-                } else {
-                    api_color
-                },
-            ],
+            &["meter-val", api_color],
         );
         api_top.append(&api_title);
         api_top.append(&api_val);
@@ -772,7 +770,7 @@ impl Board {
                     "3d" => "3D MODELS".to_string(),
                     g => g.to_uppercase(),
                 };
-                self.content.append(&label(&title, &["section-label"]));
+                self.content.append(&label(&title, &["section"]));
             }
             self.content
                 .append(&credits_ui::service_card(v, now, &on_open));
@@ -824,7 +822,7 @@ impl Board {
             );
             for (id, text) in options {
                 let b = gtk::Button::with_label(&text);
-                b.add_css_class("chip-btn");
+                b.add_css_class("flat-chip");
                 b.set_focus_on_click(false);
                 if id == filter {
                     b.add_css_class("active");
@@ -845,9 +843,9 @@ impl Board {
         }
 
         let sum = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        sum.add_css_class("card");
+        sum.add_css_class("tile");
         if snap.credits.is_empty() {
-            sum.append(&label("CYCLE SUMMARY", &["section-label"]));
+            sum.append(&label("CYCLE SUMMARY", &["section"]));
             sum.append(&label(
                 &format!(
                     "Today: ${:.4} ({} calls) · Cycle: ${:.4} / ${:.2} ({} calls)",
@@ -862,7 +860,7 @@ impl Board {
         } else {
             sum.append(&label(
                 "THIS CYCLE, IN EACH SERVICE'S OWN UNIT",
-                &["section-label"],
+                &["section"],
             ));
             let grid = gtk::Grid::new();
             grid.set_column_spacing(8);
@@ -907,7 +905,7 @@ impl Board {
 
         if rows.is_empty() {
             let empty = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            empty.add_css_class("card");
+            empty.add_css_class("tile");
             empty.append(&wrapped(
                 if snap.credits.is_empty() {
                     "No Gemini API calls recorded in this cycle yet. Use `tender gen` when Antigravity is on reset."
@@ -929,7 +927,7 @@ impl Board {
                     self.content.append(&list);
                     list = gtk::Box::new(gtk::Orientation::Vertical, 5);
                 }
-                self.content.append(&label(&d, &["section-label"]));
+                self.content.append(&label(&d, &["section"]));
                 day = d;
             }
             match row {
@@ -972,10 +970,23 @@ impl Board {
     }
 }
 
+/// The shared state color for a lamp class (`Lamp::class`), by what it means.
+fn status_of(class: &str) -> Status {
+    match class {
+        "ok" => Status::Frost,
+        "credits-ready" => Status::Go,
+        "low" | "cooldown" | "credits-wait" | "api-active" => Status::Caution,
+        "error" | "api-critical" | "credits-out" => Status::Stop,
+        "locked" => Status::Violet,
+        _ => Status::Idle,
+    }
+}
+
 /// One paid Gemini call as a ledger row.
 fn prepay_row(e: &LedgerEntry) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.add_css_class("ledger-row");
+    row.add_css_class("well");
     let tag_l = label("NB", &["abbr"]);
     tag_l.set_valign(gtk::Align::Center);
     row.append(&tag_l);
@@ -1000,11 +1011,51 @@ fn prepay_row(e: &LedgerEntry) -> gtk::Box {
     let right_cls = if e.http_status == 200 && e.error.is_none() {
         "frost"
     } else {
-        "red"
+        "stop"
     };
     let right = label(&right_txt, &["meter-val", right_cls]);
 
     row.append(&left);
     row.append(&right);
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stylesheet_uses_only_palette_tokens() {
+        let names: Vec<&str> = bar_anchor::palette::TOKENS
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        let rules: String = APP_CSS
+            .split("/*")
+            .map(|part| part.split_once("*/").map_or(part, |(_, after)| after))
+            .collect();
+        for word in rules.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@')) {
+            if let Some(color) = word.strip_prefix('@') {
+                let token = color.strip_prefix("ba_");
+                assert!(
+                    token.is_some_and(|t| names.contains(&t)),
+                    "@{color} is not a bar-anchor token"
+                );
+            }
+        }
+        assert!(!APP_CSS.contains("@define-color"));
+    }
+
+    #[test]
+    fn every_lamp_state_has_a_color_by_meaning() {
+        assert_eq!(status_of(Level::Ok.class()), Status::Frost);
+        assert_eq!(status_of(Level::Ready.class()), Status::Go);
+        assert_eq!(status_of(Level::ApiActive.class()), Status::Caution);
+        assert_eq!(status_of(Level::CreditsOut.class()), Status::Stop);
+        assert_eq!(status_of(Level::Idle.class()), Status::Idle);
+        for level in Level::ALL {
+            let idle = matches!(level, Level::Idle | Level::Spent);
+            assert_eq!(status_of(level.class()) == Status::Idle, idle, "{level:?}");
+        }
+    }
 }

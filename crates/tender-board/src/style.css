@@ -1,416 +1,139 @@
-@define-color td_panel rgba(40, 42, 46, 0.96);
-@define-color td_well rgba(26, 28, 34, 0.78);
-@define-color td_border alpha(#d8dee9, 0.14);
-@define-color td_fg #eceff4;
-@define-color td_dim #8895ae;
-@define-color td_tile rgba(59, 66, 82, 0.42);
-@define-color td_tile_border alpha(#d8dee9, 0.09);
-@define-color td_tile_hover rgba(76, 86, 106, 0.65);
-@define-color td_accent #88c0d0;
-@define-color td_ok #a3be8c;
-@define-color td_held #ebcb8b;
-@define-color td_orange #d08770;
-@define-color td_blue #81a1c1;
-@define-color td_bad #bf616a;
-
-window.tender {
-    background-color: transparent;
-}
-
-.panel {
-    background-color: @td_panel;
-    color: @td_fg;
-    border: 1px solid @td_border;
-    border-radius: 14px;
-    padding: 14px 16px 12px 16px;
-}
-
-.lamp {
-    font-size: 18px;
-    padding: 4px 10px;
-    border-radius: 8px;
-    background-color: @td_well;
-    color: @td_dim;
-}
-
-.lamp.ok {
-    color: @td_accent;
-}
-
-.lamp.low,
-.lamp.cooldown {
-    color: @td_held;
-}
-
-.lamp.credits-ready {
-    color: @td_ok;
-}
-
-.lamp.locked {
-    color: @td_blue;
-}
-
-.lamp.api-active {
-    color: @td_orange;
-}
-
-.lamp.error,
-.lamp.api-critical {
-    color: @td_bad;
-}
-
-.brand {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 1.6px;
-    color: @td_accent;
-}
-
-.sub {
-    font-size: 12px;
-    color: @td_dim;
-}
-
-.chip {
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.7px;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background-color: alpha(@td_dim, 0.16);
-    color: @td_dim;
-}
-
-.chip.ok {
-    background-color: alpha(@td_accent, 0.16);
-    color: @td_accent;
-}
-
-.chip.low,
-.chip.cooldown {
-    background-color: alpha(@td_held, 0.16);
-    color: @td_held;
-}
-
-.chip.credits-ready {
-    background-color: alpha(@td_ok, 0.16);
-    color: @td_ok;
-}
-
-.chip.locked {
-    background-color: alpha(@td_blue, 0.18);
-    color: @td_blue;
-}
-
-.chip.api-active {
-    background-color: alpha(@td_orange, 0.22);
-    color: @td_orange;
-}
-
-.chip.error,
-.chip.api-critical {
-    background-color: alpha(@td_bad, 0.22);
-    color: @td_bad;
-}
-
-.banner {
-    font-size: 11.5px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    border: 1px solid @td_border;
-    background-color: alpha(@td_blue, 0.14);
-    color: @td_fg;
-}
-
-.banner.orange {
-    background-color: alpha(@td_orange, 0.16);
-    border-color: alpha(@td_orange, 0.55);
-    color: #f3cbc0;
-}
-
-.banner.red {
-    background-color: alpha(@td_bad, 0.18);
-    border-color: alpha(@td_bad, 0.60);
-    color: #f2bcc1;
-}
-
-.notice {
-    font-size: 11px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    background-color: alpha(@td_accent, 0.14);
-    color: @td_fg;
-}
-
-.notice.bad {
-    background-color: alpha(@td_bad, 0.18);
-    color: @td_bad;
-}
-
-.tabs button,
-button.action,
-progressbar trough,
-progressbar progress {
-    background-image: none;
-    box-shadow: none;
-    text-shadow: none;
-}
-
-.tabs button {
-    background-color: @td_well;
-    color: @td_dim;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 5px 8px;
-    font-size: 12px;
-    font-weight: 600;
-}
-
-.tabs button:hover {
-    color: @td_fg;
-    background-color: @td_tile_hover;
-}
-
-.tabs button.active {
-    background-color: alpha(@td_accent, 0.18);
-    color: @td_fg;
-    border-color: alpha(@td_accent, 0.45);
-}
-
-.card {
-    background-color: @td_well;
-    border: 1px solid @td_tile_border;
-    border-radius: 10px;
-    padding: 10px 12px;
-}
-
-.meter-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: @td_fg;
-}
-
-.meter-val {
-    font-size: 12px;
-    font-weight: 700;
-    color: @td_fg;
-}
-
-.meter-val.frost {
-    color: @td_accent;
-}
-
-.meter-val.yellow {
-    color: @td_held;
-}
-
-.meter-val.orange {
-    color: @td_orange;
-}
-
-.meter-val.red {
-    color: @td_bad;
-}
-
-.meter-val.dim {
-    color: @td_dim;
-}
-
-progressbar {
-    min-height: 8px;
-}
-
-progressbar trough {
-    border: none;
-    min-height: 8px;
-    border-radius: 4px;
-    background-color: alpha(#4c566a, 0.42);
-}
-
-progressbar progress {
-    border: none;
-    min-height: 8px;
-    border-radius: 4px;
-    background-color: @td_accent;
-}
-
-progressbar.yellow progress {
-    background-color: @td_held;
-}
-
-progressbar.blue progress {
-    background-color: @td_blue;
-}
-
-progressbar.orange progress {
-    background-color: @td_orange;
-}
-
-progressbar.red progress {
-    background-color: @td_bad;
-}
-
-progressbar.dim progress {
-    background-color: @td_dim;
-}
-
-button.action {
-    background-color: @td_tile;
-    color: @td_fg;
-    border: 1px solid @td_tile_border;
-    border-radius: 8px;
-    padding: 6px 8px;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-button.action:hover {
-    background-color: @td_tile_hover;
-    border-color: alpha(@td_accent, 0.45);
-}
-
-button.action.warn {
-    border-color: alpha(@td_orange, 0.55);
-    color: @td_orange;
-}
-
-button.action.locked {
-    border-color: alpha(@td_blue, 0.60);
-    color: @td_blue;
-}
-
-.ledger-row {
-    background-color: @td_well;
-    border: 1px solid @td_tile_border;
-    border-radius: 8px;
-    padding: 6px 10px;
-}
-
-.section-label {
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.8px;
-    color: @td_dim;
-}
-
-.foot {
-    font-size: 10px;
-    color: @td_dim;
-    padding-top: 2px;
-}
-
-.dim {
-    color: @td_dim;
-}
+/* Tender's own widgets, on the look every drawer shares (bar-anchor `look`):
+   only @ba_ tokens, and nothing look.css already styles. Override any of it in
+   ~/.config/tender/style.css, or for every drawer in
+   ~/.config/bar-anchor/style.css. A rule here wins over look.css whatever its
+   selector, so a rule that sets a color names the state class (go, caution,
+   stop, frost, violet) it colors. */
 
 .small {
     font-size: 11px;
 }
 
-.banner.green {
-    background-color: alpha(@td_ok, 0.12);
-    border-color: alpha(@td_ok, 0.45);
-    color: #dbe8cf;
+/* A line across the panel about something to act on. */
+.banner {
+    font-size: 11.5px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid @ba_border;
+    background-color: alpha(@ba_frost, 0.08);
+    color: @ba_fg;
 }
 
-.banner.yellow {
-    background-color: alpha(@td_held, 0.12);
-    border-color: alpha(@td_held, 0.45);
-    color: #f3e3bf;
+.banner.go {
+    background-color: alpha(@ba_go, 0.10);
+    border-color: alpha(@ba_go, 0.45);
+    color: @ba_bright;
 }
 
-.card.clickable:hover {
-    border-color: alpha(@td_accent, 0.35);
-    background-color: @td_tile;
+.banner.caution {
+    background-color: alpha(@ba_caution, 0.10);
+    border-color: alpha(@ba_caution, 0.45);
+    color: @ba_bright;
 }
 
-.card.faded {
+.banner.stop {
+    background-color: alpha(@ba_stop, 0.12);
+    border-color: alpha(@ba_stop, 0.55);
+    color: @ba_bright;
+}
+
+/* Cards are tiles; one that opens a detail view says so on hover. */
+.tile.clickable:hover {
+    border-color: alpha(@ba_accent, 0.35);
+}
+
+.tile.faded {
     border-style: dashed;
-    border-color: alpha(#d8dee9, 0.22);
+    border-color: alpha(@ba_fg, 0.22);
 }
 
-.pill {
-    font-size: 9px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    padding: 1px 6px;
-    border-radius: 999px;
+.meter-title {
+    font-size: 12px;
+    font-weight: bold;
 }
 
-.pill.live {
-    background-color: alpha(@td_accent, 0.16);
-    color: @td_accent;
-}
-
-.pill.reported {
-    background-color: alpha(@td_blue, 0.18);
-    color: @td_blue;
-}
-
-.pill.stale,
-.pill.assumed {
-    background-color: alpha(@td_dim, 0.16);
-    color: @td_dim;
-}
-
-.pill.assumed {
-    border: 1px dashed alpha(@td_held, 0.6);
-}
-
-.abbr {
-    font-family: monospace;
-    font-size: 10px;
-    font-weight: 700;
-    padding: 1px 5px;
-    border-radius: 4px;
-    background-color: alpha(#4c566a, 0.5);
-    color: @td_dim;
+.meter-val {
+    font-size: 12px;
+    font-weight: bold;
 }
 
 .big-number {
-    font-family: monospace;
     font-size: 26px;
-    font-weight: 700;
-    color: @td_fg;
+    font-weight: bold;
+}
+
+progressbar trough,
+progressbar progress {
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    min-height: 8px;
+    border-radius: 4px;
+}
+
+progressbar trough {
+    background-color: @ba_track;
+}
+
+progressbar progress {
+    background-color: @ba_accent;
+}
+
+progressbar.caution progress {
+    background-color: @ba_caution;
+}
+
+progressbar.stop progress {
+    background-color: @ba_stop;
+}
+
+progressbar.idle progress {
+    background-color: @ba_idle;
+}
+
+/* The lock button says when paid calls are locked or running. */
+.actions button.caution {
+    color: @ba_caution;
+    border-color: alpha(@ba_caution, 0.55);
+}
+
+.actions button.violet {
+    color: @ba_violet;
+    border-color: alpha(@ba_violet, 0.6);
+}
+
+/* How fresh a credit balance is. */
+.badge.violet {
+    color: @ba_violet;
+    border-color: alpha(@ba_violet, 0.5);
+}
+
+.badge.assumed {
+    border-style: dashed;
+    border-color: alpha(@ba_caution, 0.6);
+}
+
+/* A service's short name in front of a ledger row. */
+.abbr {
+    font-size: 10px;
+    font-weight: bold;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background-color: alpha(@ba_hint, 0.6);
+    color: @ba_dim;
+}
+
+.ledger-row {
+    padding: 6px 10px;
 }
 
 .lane-unset {
-    border: 1px dashed alpha(@td_dim, 0.5);
+    border: 1px dashed alpha(@ba_dim, 0.5);
     border-radius: 4px;
     font-size: 10px;
 }
 
-.yellow-text {
-    color: @td_held;
-}
-
-.green-text {
-    color: @td_ok;
-}
-
-.accent-text {
-    color: @td_accent;
-}
-
-button.chip-btn {
-    background-image: none;
-    box-shadow: none;
-    background-color: @td_well;
-    border: 1px solid @td_tile_border;
-    border-radius: 999px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    color: @td_dim;
-    min-height: 0;
-}
-
-button.chip-btn:hover {
-    color: @td_fg;
-}
-
-button.chip-btn.active {
-    background-color: alpha(@td_accent, 0.18);
-    border-color: alpha(@td_accent, 0.45);
-    color: @td_fg;
+button.flat-chip.active {
+    background-color: @ba_tile_hover;
+    border-color: @ba_accent;
 }

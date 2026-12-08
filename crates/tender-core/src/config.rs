@@ -25,23 +25,14 @@ impl Default for BarConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `[theme_sync]`: the drawer's font. The drawer has the look every bar-anchor drawer shares; its
+/// `from` and `accent` keys, which once followed Waybar's colors, are ignored (unknown keys here
+/// are allowed, so old configs still load).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeSyncConfig {
-    /// `"waybar"` reads palette and font from `~/.config/waybar/style.css`; `"none"` keeps built-in CSS.
-    pub from: String,
+    /// The drawer's font family; unset keeps the shared drawer font.
     pub font: Option<String>,
-    pub accent: Option<String>,
-}
-
-impl Default for ThemeSyncConfig {
-    fn default() -> Self {
-        Self {
-            from: "waybar".to_string(),
-            font: None,
-            accent: None,
-        }
-    }
 }
 
 /// What one credit costs to use, shown as "about N of these left".
@@ -409,6 +400,19 @@ mod tests {
         assert!(!cfg.watches("antigravity"));
         assert!(!cfg.watches("suno"));
         assert!(cfg.watches("meshy"));
+    }
+
+    #[test]
+    fn the_retired_theme_keys_still_load() {
+        let dir = TempDir::new("cfg-theme");
+        let tmp = dir.path().join("config.toml");
+        std::fs::write(
+            &tmp,
+            "[theme_sync]\nfrom = \"waybar\"\naccent = \"#88c0d0\"\nfont = \"Iosevka\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&tmp).unwrap();
+        assert_eq!(cfg.theme_sync.font.as_deref(), Some("Iosevka"));
     }
 
     #[test]

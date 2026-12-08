@@ -2,6 +2,7 @@
 //! the spend rows of the ledger.
 
 use crate::drawer::{label, wrapped};
+use bar_anchor::palette::{self, unit};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use gtk::prelude::*;
 use std::rc::Rc;
@@ -10,11 +11,12 @@ use tender_core::credits::{
     Empty, Freshness, ResetSource, ServiceView, Spend, format_wait, format_when, thousands,
 };
 
-/// Nord, matching style.css: frost, yellow, dim, blue, red.
-const FROST: (f64, f64, f64) = (0.533, 0.753, 0.816);
-const YELLOW: (f64, f64, f64) = (0.922, 0.796, 0.545);
-const DIM: (f64, f64, f64) = (0.533, 0.584, 0.682);
-const GREEN: (f64, f64, f64) = (0.639, 0.745, 0.549);
+/// The shared palette, for what cairo draws.
+const FROST: (f64, f64, f64) = unit(palette::FROST);
+const CAUTION: (f64, f64, f64) = unit(palette::CAUTION);
+const DIM: (f64, f64, f64) = unit(palette::DIM);
+const GO: (f64, f64, f64) = unit(palette::GO);
+const FG: (f64, f64, f64) = unit(palette::FG);
 
 pub type OnKey = Rc<dyn Fn(&str)>;
 
@@ -32,11 +34,14 @@ fn spacer() -> gtk::Box {
     b
 }
 
-fn bar(fraction: f64, color: &str) -> gtk::ProgressBar {
+/// `tone` is a label's color class: `frost`, `caution` or `dim`.
+fn bar(fraction: f64, tone: &str) -> gtk::ProgressBar {
     let b = gtk::ProgressBar::new();
     b.set_fraction(fraction.clamp(0.0, 1.0));
-    if color != "frost" {
-        b.add_css_class(color);
+    match tone {
+        "dim" => b.add_css_class("idle"),
+        "frost" => {}
+        other => b.add_css_class(other),
     }
     b
 }
@@ -57,12 +62,12 @@ fn amount(left: Option<u64>, limit: Option<u64>) -> String {
     }
 }
 
-/// The color of a service's numbers: dim when not to be trusted, yellow when empty.
+/// The color of a service's numbers: dim when not to be trusted, caution when empty.
 fn tone(v: &ServiceView, which: Empty) -> &'static str {
     if matches!(v.freshness, Freshness::Stale | Freshness::Unknown) {
         "dim"
     } else if v.empty == Some(which) {
-        "yellow"
+        "caution"
     } else {
         "frost"
     }
@@ -74,13 +79,13 @@ fn pill(v: &ServiceView, now: DateTime<Utc>) -> gtk::Label {
         .map(|t| format_wait((now - t).num_seconds()))
         .unwrap_or_default();
     let (text, class) = match v.freshness {
-        Freshness::Live => ("LIVE".to_string(), "live"),
-        Freshness::Reported => (format!("REPORTED {age}"), "reported"),
-        Freshness::Stale => (format!("STALE {age}"), "stale"),
+        Freshness::Live => ("LIVE".to_string(), "frost"),
+        Freshness::Reported => (format!("REPORTED {age}"), "violet"),
+        Freshness::Stale => (format!("STALE {age}"), "idle"),
         Freshness::Assumed => ("ASSUMED".to_string(), "assumed"),
-        Freshness::Unknown => ("NEVER READ".to_string(), "stale"),
+        Freshness::Unknown => ("NEVER READ".to_string(), "idle"),
     };
-    let l = label(&text, &["pill", class]);
+    let l = label(&text, &["badge", class]);
     l.set_valign(gtk::Align::Center);
     l
 }
@@ -153,7 +158,7 @@ fn notes(v: &ServiceView) -> Vec<gtk::Label> {
                 "Refill overdue: expected {}, but a later reading still showed the old balance.",
                 format_when(t)
             ),
-            &["small", "yellow-text"],
+            &["small", "caution"],
         ));
     }
     if let Some(s) = &v.suggestion {
@@ -173,7 +178,7 @@ fn clickable(w: &gtk::Box, key: &str, on_open: &OnKey) {
 
 pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk::Box {
     let card = vbox(6);
-    card.add_css_class("card");
+    card.add_css_class("tile");
     if matches!(v.freshness, Freshness::Stale | Freshness::Unknown) {
         card.add_css_class("faded");
     }
@@ -221,10 +226,7 @@ pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk
 
     let bottom = hbox(6);
     let (status, warn) = status_text(v, now);
-    let l = label(
-        &status,
-        &["small", if warn { "yellow-text" } else { "dim" }],
-    );
+    let l = label(&status, &["small", if warn { "caution" } else { "dim" }]);
     l.set_hexpand(true);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
     bottom.append(&l);
@@ -278,7 +280,7 @@ fn lane(v: &ServiceView, now: DateTime<Utc>) -> gtk::Widget {
         cr.rectangle(x0, h / 2.0 - 3.0, (x1 - x0).max(2.0), 6.0);
         let _ = cr.fill();
         if !beyond {
-            let c = if dashed { YELLOW } else { FROST };
+            let c = if dashed { CAUTION } else { FROST };
             cr.set_source_rgb(c.0, c.1, c.2);
             cr.set_line_width(2.0);
             if dashed {
@@ -330,18 +332,18 @@ pub fn resets(
     let mut out: Vec<gtk::Widget> = Vec::new();
 
     let cal = vbox(8);
-    cal.add_css_class("card");
+    cal.add_css_class("tile");
     let head = hbox(6);
     let month = now
         .with_timezone(&Local)
         .format("%B %Y")
         .to_string()
         .to_uppercase();
-    head.append(&label(&month, &["section-label"]));
+    head.append(&label(&month, &["section"]));
     head.append(&spacer());
     head.append(&label(
         &format!("today {}", now.with_timezone(&Local).format("%a %-d")),
-        &["small", "accent-text"],
+        &["small", "frost"],
     ));
     cal.append(&head);
     let grid = gtk::Grid::new();
@@ -363,7 +365,7 @@ pub fn resets(
     cal.append(&legend);
     out.push(cal.upcast());
 
-    out.push(label("NEXT REFILLS", &["section-label"]).upcast());
+    out.push(label("NEXT REFILLS", &["section"]).upcast());
     let list = vbox(6);
     struct Row {
         at: Option<DateTime<Utc>>,
@@ -418,6 +420,7 @@ pub fn resets(
     for r in rows {
         let row = gtk::Grid::new();
         row.add_css_class("ledger-row");
+        row.add_css_class("well");
         row.set_column_spacing(8);
         let when = label(
             &if r.guess {
@@ -425,7 +428,7 @@ pub fn resets(
             } else {
                 r.when
             },
-            &["meter-val", if r.guess { "yellow" } else { "frost" }],
+            &["meter-val", if r.guess { "caution" } else { "frost" }],
         );
         when.set_width_chars(8);
         row.attach(&when, 0, 0, 1, 2);
@@ -436,7 +439,7 @@ pub fn resets(
         let sub = label(&r.sub, &["small", "dim"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         row.attach(&sub, 1, 1, 1, 1);
-        let wait = label(&r.wait, &["small", "accent-text"]);
+        let wait = label(&r.wait, &["small", "frost"]);
         wait.set_xalign(1.0);
         row.attach(&wait, 2, 0, 1, 2);
         if let Some(k) = &r.key {
@@ -455,9 +458,9 @@ pub fn resets(
         .filter(|v| v.projected_at_reset.is_some())
         .collect();
     if !paced.is_empty() {
-        out.push(label("LEFT WHEN IT REFILLS", &["section-label"]).upcast());
+        out.push(label("LEFT WHEN IT REFILLS", &["section"]).upcast());
         let card = vbox(7);
-        card.add_css_class("card");
+        card.add_css_class("tile");
         for v in paced {
             let row = hbox(8);
             let what = label(&format!("{}, at this week's pace", v.name), &["small"]);
@@ -467,7 +470,7 @@ pub fn resets(
             let (text, cls) = if p >= 0 {
                 (format!("~{} spare", thousands(p as u64)), "frost")
             } else {
-                ("runs out first".to_string(), "yellow")
+                ("runs out first".to_string(), "caution")
             };
             row.append(&label(&text, &["meter-val", cls]));
             card.append(&row);
@@ -506,7 +509,7 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
             4.0 + ((t - start).num_seconds() as f64 / span).clamp(0.0, 1.0) * (w - 8.0)
         };
         let y = |n: f64| 6.0 + (1.0 - (n / top).clamp(0.0, 1.0)) * (h - 14.0);
-        cr.set_source_rgba(0.85, 0.87, 0.91, 0.12);
+        cr.set_source_rgba(FG.0, FG.1, FG.2, 0.12);
         cr.set_line_width(1.0);
         cr.move_to(4.0, y(0.0));
         cr.line_to(w - 4.0, y(0.0));
@@ -541,7 +544,7 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
             cr.line_to(x(end), y(p.max(0) as f64));
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
-            let c = if p >= 0 { GREEN } else { YELLOW };
+            let c = if p >= 0 { GO } else { CAUTION };
             cr.set_source_rgb(c.0, c.1, c.2);
             cr.arc(
                 x(end) - 3.0,
@@ -567,9 +570,9 @@ pub struct DetailActions {
     pub open: Rc<dyn Fn(&str)>,
 }
 
+/// A button for an `.actions` row.
 fn action(text: &str, f: impl Fn() + 'static) -> gtk::Button {
     let b = gtk::Button::with_label(text);
-    b.add_css_class("action");
     b.set_focus_on_click(false);
     b.connect_clicked(move |_| f());
     b
@@ -578,6 +581,7 @@ fn action(text: &str, f: impl Fn() + 'static) -> gtk::Button {
 pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<gtk::Widget> {
     let mut out: Vec<gtk::Widget> = Vec::new();
     let head = hbox(8);
+    head.add_css_class("actions");
     let back = acts.back.clone();
     head.append(&action("‹ Overview", move || back()));
     head.append(&spacer());
@@ -585,7 +589,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     out.push(head.upcast());
 
     let big = vbox(8);
-    big.add_css_class("card");
+    big.add_css_class("tile");
     let row = hbox(8);
     row.append(&label(
         &v.left.map(thousands).unwrap_or_else(|| "?".into()),
@@ -602,9 +606,9 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     row.append(&of);
     // The headline is the credit balance: an empty downloads meter shows on its own row.
     let (verdict, cls) = match (v.empty, v.projected_at_reset) {
-        (Some(Empty::Credits), _) => ("empty", "yellow-text"),
-        (None, Some(p)) if p < 0 => ("runs out first", "yellow-text"),
-        (None, Some(_)) => ("lasts the cycle", "green-text"),
+        (Some(Empty::Credits), _) => ("empty", "caution"),
+        (None, Some(p)) if p < 0 => ("runs out first", "caution"),
+        (None, Some(_)) => ("lasts the cycle", "go"),
         _ => ("", "dim"),
     };
     let verdict = label(verdict, &["small", cls]);
@@ -668,9 +672,9 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
                 .to_uppercase()
         })
         .unwrap_or_else(|| "?".into());
-    out.push(label(&format!("BALANCE · {since} TO {until}"), &["section-label"]).upcast());
+    out.push(label(&format!("BALANCE · {since} TO {until}"), &["section"]).upcast());
     let chart_card = vbox(6);
-    chart_card.add_css_class("card");
+    chart_card.add_css_class("tile");
     chart_card.append(&chart(v, now));
     let pace = match (v.pace_per_day, v.projected_at_reset) {
         (Some(p), Some(e)) if e >= 0 => format!(
@@ -690,9 +694,9 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     chart_card.append(&wrapped(&pace, &["small", "dim"]));
     out.push(chart_card.upcast());
 
-    out.push(label("RESET", &["section-label"]).upcast());
+    out.push(label("RESET", &["section"]).upcast());
     let grid = gtk::Grid::new();
-    grid.add_css_class("card");
+    grid.add_css_class("tile");
     grid.set_column_spacing(12);
     grid.set_row_spacing(6);
     let mut rows: Vec<(String, String)> = Vec::new();
@@ -738,14 +742,14 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     }
 
     if !v.costs.is_empty() {
-        out.push(label("WHAT A JOB COSTS", &["section-label"]).upcast());
+        out.push(label("WHAT A JOB COSTS", &["section"]).upcast());
         let tiles = gtk::Grid::new();
         tiles.set_column_spacing(6);
         tiles.set_row_spacing(6);
         tiles.set_column_homogeneous(true);
         for (i, c) in v.costs.iter().take(6).enumerate() {
             let t = vbox(2);
-            t.add_css_class("card");
+            t.add_css_class("tile");
             t.append(&label(&thousands(c.credits), &["meter-val"]));
             let l = label(&c.label, &["small", "dim"]);
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -756,6 +760,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     }
 
     let buttons = hbox(6);
+    buttons.add_css_class("actions");
     buttons.set_homogeneous(true);
     if v.reader != "manual" {
         let (read, key) = (acts.read.clone(), v.key.clone());
@@ -777,6 +782,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
 pub fn spend_row(s: &Spend, abbr: &str) -> gtk::Box {
     let row = hbox(8);
     row.add_css_class("ledger-row");
+    row.add_css_class("well");
     let tag = label(abbr, &["abbr"]);
     tag.set_valign(gtk::Align::Center);
     row.append(&tag);

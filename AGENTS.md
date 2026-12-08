@@ -6,7 +6,7 @@ Nano Banana image quota tracker, paid Gemini API Prepay wrapper, Waybar lamp, an
 
 - `tender-core`: everything but the surfaces. `guard` (the checks before a purchase and the reservation), `ledger` (state, ledger, in-flight markers), `batch/` (manifest, job records, remote calls, collecting), `api` (one image), `http` (the only place that holds the key), `image_out`, `snapshot` (what every surface shows), `lamp`, `antigravity`, `waybar`. No Wayland/GTK4.
 - `tender`: CLI and Waybar module. `args` is the strict parser; `tests/cli.rs` runs the binary against a fake API on loopback.
-- `tender-board`: Linux GTK4 + `gtk4-layer-shell` drawer anchored via `bar-anchor`, with headless Broadway screenshot support (`GDK_BACKEND=broadway tender-board --shot out.png [overview|ledger]`).
+- `tender-board`: Linux GTK4 + `gtk4-layer-shell` drawer on `bar-anchor`'s shared drawer, look and widgets (`style.css` holds only tender's own widgets, in `@ba_` tokens), with headless Broadway screenshot support (`GDK_BACKEND=broadway tender-board --shot out.png [overview|ledger]`).
 
 ## Build and test
 
@@ -28,7 +28,7 @@ Check `free -g` has at least 16 GB available, then run under `lowprio`:
 
 ## Isolation
 
-Set `TENDER_CONFIG_DIR`, `TENDER_STATE_DIR`, `TENDER_RUNTIME_DIR`, `TENDER_ANTIGRAVITY_BRAIN_DIR`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `BAR_ANCHOR_RUNTIME_DIR` to test away from the live desktop. Without `XDG_RUNTIME_DIR` or `BAR_ANCHOR_RUNTIME_DIR` a test board tells every live drawer to hide and shares their mouse binds; without `XDG_CONFIG_HOME` it reads the live Waybar style. `TENDER_API_ROOT=http://127.0.0.1:<port>` points API calls at a local fake.
+Set `TENDER_CONFIG_DIR`, `TENDER_STATE_DIR`, `TENDER_RUNTIME_DIR`, `TENDER_ANTIGRAVITY_BRAIN_DIR`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `BAR_ANCHOR_RUNTIME_DIR` to test away from the live desktop. Without `XDG_RUNTIME_DIR` or `BAR_ANCHOR_RUNTIME_DIR` a test board tells every live drawer to hide and shares their mouse binds; without `XDG_CONFIG_HOME` it loads the live `~/.config/bar-anchor/style.css`. `TENDER_API_ROOT=http://127.0.0.1:<port>` points API calls at a local fake.
 
 ## Release
 

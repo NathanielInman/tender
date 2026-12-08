@@ -6,8 +6,6 @@ mod credits_ui;
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-mod theme;
 
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
