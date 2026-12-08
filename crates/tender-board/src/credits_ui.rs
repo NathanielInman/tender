@@ -1,8 +1,8 @@
 //! Drawer widgets for monthly credit services: cards, the resets timeline, the detail view and
 //! the spend rows of the ledger.
 
-use crate::drawer::{label, wrapped};
 use bar_anchor::palette::{self, unit};
+use bar_anchor::widgets::{self, Status, label, set_status, wrapped};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use gtk::prelude::*;
 use std::rc::Rc;
@@ -34,16 +34,19 @@ fn spacer() -> gtk::Box {
     b
 }
 
-/// `tone` is a label's color class: `frost`, `caution` or `dim`.
-fn bar(fraction: f64, tone: &str) -> gtk::ProgressBar {
-    let b = gtk::ProgressBar::new();
-    b.set_fraction(fraction.clamp(0.0, 1.0));
-    match tone {
-        "dim" => b.add_css_class("idle"),
-        "frost" => {}
-        other => b.add_css_class(other),
-    }
-    b
+/// A meter in the color of a label's `tone` class: `frost`, `caution`, `stop` or `dim`.
+pub fn meter(fraction: f64, tone: &str) -> gtk::LevelBar {
+    let m = widgets::meter(fraction, false);
+    set_status(
+        &m,
+        match tone {
+            "caution" => Status::Caution,
+            "stop" => Status::Stop,
+            "dim" => Status::Idle,
+            _ => Status::Frost,
+        },
+    );
+    m
 }
 
 fn fraction(left: Option<u64>, limit: Option<u64>) -> f64 {
@@ -150,6 +153,7 @@ fn notes(v: &ServiceView) -> Vec<gtk::Label> {
                 format_when(t)
             ),
             &["small", "dim"],
+            None,
         ));
     }
     if let Some(t) = v.overdue_since {
@@ -159,10 +163,11 @@ fn notes(v: &ServiceView) -> Vec<gtk::Label> {
                 format_when(t)
             ),
             &["small", "caution"],
+            None,
         ));
     }
     if let Some(s) = &v.suggestion {
-        out.push(wrapped(s, &["small", "dim"]));
+        out.push(wrapped(s, &["small", "dim"], None));
     }
     out
 }
@@ -211,7 +216,7 @@ pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk
             let n = label(name, &["small", "dim"]);
             n.set_width_chars(9);
             grid.attach(&n, 0, row, 1, 1);
-            let b = bar(fraction(left, limit), tone(v, which));
+            let b = meter(fraction(left, limit), tone(v, which));
             b.set_hexpand(true);
             b.set_valign(gtk::Align::Center);
             grid.attach(&b, 1, row, 1, 1);
@@ -221,7 +226,7 @@ pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk
         }
         card.append(&grid);
     } else {
-        card.append(&bar(fraction(v.left, v.limit), tone(v, Empty::Credits)));
+        card.append(&meter(fraction(v.left, v.limit), tone(v, Empty::Credits)));
     }
 
     let bottom = hbox(6);
@@ -478,6 +483,7 @@ pub fn resets(
         card.append(&wrapped(
             "Monthly credits lapse at the refill unless the plan rolls them over.",
             &["small", "dim"],
+            None,
         ));
         out.push(card.upcast());
     }
@@ -615,7 +621,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     verdict.set_valign(gtk::Align::End);
     row.append(&verdict);
     big.append(&row);
-    big.append(&bar(fraction(v.left, v.limit), tone(v, Empty::Credits)));
+    big.append(&meter(fraction(v.left, v.limit), tone(v, Empty::Credits)));
     let sub = hbox(6);
     let can = match (v.left, v.costs.as_slice()) {
         (Some(l), [a, b, ..]) => format!(
@@ -691,7 +697,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
         }
         _ => "Not enough readings this week for a pace.".into(),
     };
-    chart_card.append(&wrapped(&pace, &["small", "dim"]));
+    chart_card.append(&wrapped(&pace, &["small", "dim"], None));
     out.push(chart_card.upcast());
 
     out.push(label("RESET", &["section"]).upcast());
@@ -732,7 +738,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     }
     for (i, (k, val)) in rows.into_iter().enumerate() {
         grid.attach(&label(&k, &["small", "dim"]), 0, i as i32, 1, 1);
-        let l = wrapped(&val, &["small"]);
+        let l = wrapped(&val, &["small"], None);
         l.set_hexpand(true);
         grid.attach(&l, 1, i as i32, 1, 1);
     }

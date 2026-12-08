@@ -62,33 +62,11 @@
     font-weight: bold;
 }
 
-progressbar trough,
-progressbar progress {
-    background-image: none;
-    box-shadow: none;
-    border: none;
-    min-height: 8px;
-    border-radius: 4px;
-}
-
-progressbar trough {
-    background-color: @ba_track;
-}
-
-progressbar progress {
-    background-color: @ba_accent;
-}
-
-progressbar.caution progress {
-    background-color: @ba_caution;
-}
-
-progressbar.stop progress {
-    background-color: @ba_stop;
-}
-
-progressbar.idle progress {
-    background-color: @ba_idle;
+/* look.css pads labels with the class empty (an empty list's message), and a
+   meter's unfilled block has that class too, which made every meter 42 px
+   tall. */
+levelbar.meter block.empty {
+    padding: 0;
 }
 
 /* The lock button says when paid calls are locked or running. */

@@ -113,6 +113,8 @@ The drawer looks like every other bar-anchor drawer (Switchyard's palette and a 
 font = "Iosevka"   # unset keeps the shared drawer font
 ```
 
+Its keys are the ones every drawer shares: `1`-`3`, Tab and Shift+Tab switch tabs, and Esc steps back out of a service's detail view, then closes the drawer. Tender's own: `r` reads balances (only the open service's in its detail view), `l` locks or unlocks paid API calls, `b` opens billing, Backspace leaves a detail view. Letters never act with Ctrl, Alt or Super held, or again while held down.
+
 ## Install
 
 Linux binaries for x86_64 and aarch64 are on the [releases page](https://github.com/NathanielInman/tender/releases). Both need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself:

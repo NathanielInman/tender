@@ -5,8 +5,9 @@ use crate::credits_ui::{self, DetailActions, OnKey};
 use async_channel::Sender;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
+use bar_anchor::keys::{self, Nav, NavKeys, Press};
 use bar_anchor::look;
-use bar_anchor::widgets::{Status, set_status};
+use bar_anchor::widgets::{self, Footer, Header, Notice, Status, Tabs, Tone, label, wrapped};
 use chrono::{Local, Utc};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -49,14 +50,11 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Overview, Tab::Resets, Tab::Ledger];
-    fn label(self) -> &'static str {
-        match self {
-            Tab::Overview => "Overview",
-            Tab::Resets => "Resets",
-            Tab::Ledger => "Ledger",
-        }
-    }
+    const ALL: [(Tab, &'static str); 3] = [
+        (Tab::Overview, "Overview"),
+        (Tab::Resets, "Resets"),
+        (Tab::Ledger, "Ledger"),
+    ];
 }
 
 /// The drawer's contents and what it does; [`Drawer`] is the window they open in.
@@ -69,36 +67,18 @@ pub struct Board {
     shown: RefCell<Option<String>>,
     scanner: RefCell<TranscriptScanner>,
     tab: Cell<Tab>,
-    tabs: Vec<(Tab, gtk::Button)>,
+    tabs: Tabs<Tab>,
     /// The credit service whose detail view is open, over the current tab.
     detail: RefCell<Option<String>>,
     /// Ledger filter: `None` for everything, `nb` for Nano Banana, else a service key.
     filter: RefCell<Option<String>>,
-    lamp: gtk::Label,
-    sub: gtk::Label,
-    chip: gtk::Label,
-    notice: gtk::Label,
+    header: Header,
+    notice: Notice,
+    footer: Footer,
     content: gtk::Box,
     actions: gtk::Box,
     lock_button: gtk::Button,
-    notice_timer: RefCell<Option<glib::SourceId>>,
     shooting: Cell<bool>,
-}
-
-pub(crate) fn label(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_xalign(0.0);
-    for c in classes {
-        l.add_css_class(c);
-    }
-    l
-}
-
-pub(crate) fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = label(text, classes);
-    l.set_wrap(true);
-    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    l
 }
 
 fn tender_exe() -> PathBuf {
@@ -142,39 +122,13 @@ impl Board {
         let paths = Paths::from_env();
         let cfg = Config::load(&paths.config_file()).unwrap_or_default();
 
-        let lamp = label(SPARK, &["lamp", "idle"]);
-        lamp.set_valign(gtk::Align::Center);
-        let brand = label("TENDER", &["brand"]);
-        let sub = label("Generation fuel", &["sub"]);
-        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        who.set_hexpand(true);
-        who.append(&brand);
-        who.append(&sub);
-        let chip = label("IDLE", &["chip", "idle"]);
-        chip.set_valign(gtk::Align::Center);
-
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header.add_css_class("header");
-        header.append(&lamp);
-        header.append(&who);
-        header.append(&chip);
-
-        let notice = wrapped("", &["notice"]);
-        notice.set_visible(false);
-
-        let tabrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        tabrow.add_css_class("tabs");
-        tabrow.set_homogeneous(true);
-        let tabs: Vec<(Tab, gtk::Button)> = Tab::ALL
-            .iter()
-            .map(|t| {
-                let b = gtk::Button::with_label(t.label());
-                b.set_focus_on_click(false);
-                tabrow.append(&b);
-                (*t, b)
-            })
-            .collect();
+        let header = Header::new("TENDER");
+        header.lamp.set_text(SPARK);
+        header.set_sub("Generation fuel");
+        header.set_tone(Status::Idle, "IDLE");
+        let notice = Notice::new();
+        let tabs = Tabs::new(&Tab::ALL, false);
+        tabs.select(Tab::Overview);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let scroll = gtk::ScrolledWindow::new();
@@ -189,18 +143,15 @@ impl Board {
         body.append(&actions);
         scroll.set_child(Some(&body));
 
-        let foot = label(
-            "1-3 tabs · click a service · r read balances · l lock · Esc",
-            &["footer"],
-        );
+        let footer = Footer::new();
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.add_css_class("panel");
-        panel.append(&header);
-        panel.append(&notice);
-        panel.append(&tabrow);
+        panel.append(&header.root);
+        panel.append(notice.widget());
+        panel.append(tabs.widget());
         panel.append(&scroll);
-        panel.append(&foot);
+        panel.append(footer.widget());
 
         let width = cfg.bar.drawer_width.max(368);
         let defaults = Options::new("tender", "Tender");
@@ -231,14 +182,12 @@ impl Board {
             tabs,
             detail: RefCell::new(None),
             filter: RefCell::new(None),
-            lamp,
-            sub,
-            chip,
+            header,
             notice,
+            footer,
             content,
             actions,
             lock_button,
-            notice_timer: RefCell::new(None),
             shooting: Cell::new(shot),
         });
         board.connect();
@@ -255,15 +204,12 @@ impl Board {
                 }
             });
         }
-        for (tab, b) in &self.tabs {
-            let w = Rc::downgrade(self);
-            let tab = *tab;
-            b.connect_clicked(move |_| {
-                if let Some(d) = w.upgrade() {
-                    d.set_tab(tab);
-                }
-            });
-        }
+        let w = Rc::downgrade(self);
+        self.tabs.connect_selected(move |tab| {
+            if let Some(d) = w.upgrade() {
+                d.set_tab(tab);
+            }
+        });
 
         self.add_action(&self.lock_button, |d| d.send_cli(["lock-toggle"]));
         for (text, act) in [
@@ -277,15 +223,11 @@ impl Board {
             self.add_action(&gtk::Button::with_label(text), act);
         }
 
-        let keys = gtk::EventControllerKey::new();
         let w = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, _| {
-            let Some(d) = w.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            d.on_key(key)
+        keys::attach(self.d.window(), move |press| match w.upgrade() {
+            Some(d) => d.on_key(press),
+            None => glib::Propagation::Proceed,
         });
-        self.d.window().add_controller(keys);
     }
 
     fn add_action(self: &Rc<Self>, button: &gtk::Button, act: fn(&Rc<Self>)) {
@@ -301,12 +243,36 @@ impl Board {
         self.actions.append(button);
     }
 
-    fn on_key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
-        match key {
-            gdk::Key::Escape => self.hide(Close::Escape),
-            gdk::Key::_1 => self.set_tab(Tab::Overview),
-            gdk::Key::_2 => self.set_tab(Tab::Resets),
-            gdk::Key::_3 => self.set_tab(Tab::Ledger),
+    /// The shared keys (Esc steps back from a detail view, then closes; Tab, Shift+Tab and 1-3
+    /// pick a tab), then tender's own letters.
+    fn on_key(self: &Rc<Self>, press: Press) -> glib::Propagation {
+        let nav = press.nav(NavKeys {
+            tabs: self.tabs.count(),
+            filter: false,
+            nested: self.detail.borrow().is_some(),
+            typing: false,
+        });
+        if let Some(nav) = nav {
+            let tab = match nav {
+                Nav::Close => {
+                    self.hide(Close::Escape);
+                    None
+                }
+                Nav::Back => {
+                    self.close_detail();
+                    None
+                }
+                Nav::Tab(i) => self.tabs.nth(i),
+                Nav::NextTab => self.tabs.step(1),
+                Nav::PrevTab => self.tabs.step(-1),
+                Nav::Filter => None,
+            };
+            if let Some(tab) = tab {
+                self.set_tab(tab);
+            }
+            return glib::Propagation::Stop;
+        }
+        match press.key {
             gdk::Key::BackSpace => self.close_detail(),
             gdk::Key::l => self.send_cli(["lock-toggle"]),
             gdk::Key::b => self.send_cli(["open-billing"]),
@@ -357,30 +323,11 @@ impl Board {
                     self.reload();
                 }
             }
-            Msg::Notice(text, is_bad) => self.show_notice(&text, is_bad),
-        }
-    }
-
-    fn show_notice(self: &Rc<Self>, text: &str, is_bad: bool) {
-        if let Some(src) = self.notice_timer.take() {
-            src.remove();
-        }
-        self.notice.set_text(text);
-        if is_bad {
-            self.notice.add_css_class("error");
-        } else {
-            self.notice.remove_css_class("error");
-        }
-        self.notice.set_visible(!text.is_empty());
-        let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(Duration::from_secs(4), move || {
-            if let Some(d) = w.upgrade() {
-                // The source is gone once this returns; removing it later would panic.
-                d.notice_timer.take();
-                d.notice.set_visible(false);
+            Msg::Notice(text, is_bad) => {
+                let tone = if is_bad { Tone::Error } else { Tone::Info };
+                self.notice.flash(&text, tone, tone.lasts());
             }
-        });
-        self.notice_timer.replace(Some(id));
+        }
     }
 
     fn open(self: &Rc<Self>, anchor: Option<Anchor>) {
@@ -433,19 +380,10 @@ impl Board {
         })
     }
 
-    fn clear_content(&self) {
-        while let Some(child) = self.content.first_child() {
-            self.content.remove(&child);
-        }
-    }
-
     fn update_header(&self, class: &str, chip: &str, cfg: &Config) {
-        let status = status_of(class);
-        set_status(&self.lamp, status);
-        set_status(&self.chip, status);
-        self.chip.set_text(chip);
+        self.header.set_tone(status_of(class), chip);
         let services = cfg.credits.len();
-        self.sub.set_text(&if services == 0 {
+        self.header.set_sub(&if services == 0 {
             format!(
                 "NB2 included + {} Prepay",
                 resolve_model(&cfg.default_model)
@@ -485,16 +423,26 @@ impl Board {
         }
         self.shown.replace(Some(view));
 
-        for (t, b) in &self.tabs {
-            if *t == cur_tab {
-                b.add_css_class("active");
-            } else {
-                b.remove_css_class("active");
-            }
-        }
+        self.tabs.select(cur_tab);
+        let in_detail = self.detail.borrow().is_some();
         self.actions
-            .set_visible(cur_tab == Tab::Overview && self.detail.borrow().is_none());
-        self.clear_content();
+            .set_visible(cur_tab == Tab::Overview && !in_detail);
+        self.footer.set_hints(if in_detail {
+            &[
+                ("1-3", "tabs"),
+                ("r", "read"),
+                ("l", "lock"),
+                ("Esc", "back"),
+            ]
+        } else {
+            &[
+                ("1-3", "tabs"),
+                ("r", "read balances"),
+                ("l", "lock"),
+                ("Esc", "close"),
+            ]
+        });
+        widgets::clear(&self.content);
         match loaded {
             Ok((ctx, snap)) => {
                 self.render_snapshot(&ctx.cfg, &snap, now);
@@ -507,6 +455,7 @@ impl Board {
                         "{e:#}. Paid calls are refused until this is fixed. Run `tender doctor`."
                     ),
                     &["banner", "stop"],
+                    None,
                 ));
             }
         }
@@ -568,13 +517,14 @@ impl Board {
             // What is ready to use, green; the rest is on the cards.
             for f in fuel(snap, cfg, Utc::now()).iter().filter(|f| f.ready) {
                 self.content
-                    .append(&wrapped(&format!("{}.", f.line), &["banner", "go"]));
+                    .append(&wrapped(&format!("{}.", f.line), &["banner", "go"], None));
             }
         } else {
             for o in outages(&snap.credits, cfg, Utc::now()) {
                 self.content.append(&wrapped(
                     &format!("{}.", outage_line(&o, snap)),
                     &["banner", if o.long { "stop" } else { "caution" }],
+                    None,
                 ));
             }
         }
@@ -582,24 +532,26 @@ impl Board {
             self.content.append(&wrapped(
                 &format!("{p}. Credit balances may be wrong; image calls are unaffected."),
                 &["banner", "stop"],
+                None,
             ));
         }
         for p in &snap.problems {
             self.content.append(&wrapped(
                 &format!("{p}. Paid calls are refused until then."),
                 &["banner", "stop"],
+                None,
             ));
         }
         if wallet.api_locked {
             self.content.append(&wrapped(
                 "Paid API calls are LOCKED by tender. Middle-click Waybar or click Unlock API to allow `tender gen`.",
-                &["banner"],
+                &["banner"], None,
             ));
         }
         if wallet.exhausted_402 {
             self.content.append(&wrapped(
                 "Gemini API Prepay balance hit $0 (HTTP 402). Add credits in AI Studio, then click +$25 or run `tender topup`.",
-                &["banner", "stop"],
+                &["banner", "stop"], None,
             ));
         } else if wallet.is_critical(cfg) {
             self.content.append(&wrapped(
@@ -607,7 +559,7 @@ impl Board {
                     "Gemini API Prepay is {:.0}% saturated (${:.2} left). tender stops paid calls at the deposit.",
                     wallet.saturation_pct, wallet.remaining_usd
                 ),
-                &["banner", "stop"],
+                &["banner", "stop"], None,
             ));
         } else if wallet.api_active {
             self.content.append(&wrapped(
@@ -616,10 +568,12 @@ impl Board {
                     cfg.default_model, wallet.spent_usd, wallet.deposit_usd
                 ),
                 &["banner", "caution"],
+                None,
             ));
         }
         if let Some(line) = batch_line(wallet) {
-            self.content.append(&wrapped(&line, &["small", "dim"]));
+            self.content
+                .append(&wrapped(&line, &["small", "dim"], None));
         }
     }
 
@@ -657,19 +611,12 @@ impl Board {
         agy_top.append(&agy_val);
         agy_card.append(&agy_top);
 
-        let agy_bar = gtk::ProgressBar::new();
         let agy_frac = if agy.on_cooldown || agy.estimated_cap == 0 {
             0.0
         } else {
-            (agy.remaining as f64 / agy.estimated_cap as f64).clamp(0.0, 1.0)
+            agy.remaining as f64 / agy.estimated_cap as f64
         };
-        agy_bar.set_fraction(agy_frac);
-        if agy_color == "caution" {
-            agy_bar.add_css_class("caution");
-        } else if agy_color == "dim" {
-            agy_bar.add_css_class("idle");
-        }
-        agy_card.append(&agy_bar);
+        agy_card.append(&credits_ui::meter(agy_frac, agy_color));
 
         let agy_sub = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let agy_left_s = if agy.on_cooldown {
@@ -729,10 +676,7 @@ impl Board {
         api_top.append(&api_val);
         api_card.append(&api_top);
 
-        let api_bar = gtk::ProgressBar::new();
-        api_bar.set_fraction((wallet.saturation_pct / 100.0).clamp(0.0, 1.0));
-        api_bar.add_css_class(api_color);
-        api_card.append(&api_bar);
+        api_card.append(&credits_ui::meter(wallet.saturation_pct / 100.0, api_color));
 
         let est_std = spec
             .map(|m| (wallet.remaining_usd / m.est_1k_std_usd).floor() as u64)
@@ -810,7 +754,7 @@ impl Board {
         let filter = self.filter.borrow().clone();
 
         if !snap.credits.is_empty() {
-            let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let chips = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             let mut options: Vec<(Option<String>, String)> = vec![
                 (None, "All".into()),
                 (Some("nb".into()), "Nano Banana".into()),
@@ -912,7 +856,7 @@ impl Board {
                 } else {
                     "Nothing recorded yet. Paid image calls land here, and credits spent elsewhere once someone runs `tender credits spend`."
                 },
-                &["small", "dim"],
+                &["small", "dim"], None,
             ));
             self.content.append(&empty);
             return;
@@ -950,6 +894,7 @@ impl Board {
             self.content.append(&wrapped(
                 "Credit rows are written by whoever spent them, with `tender credits spend`.",
                 &["small", "dim"],
+                None,
             ));
         }
     }
