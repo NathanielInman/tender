@@ -1,17 +1,13 @@
 //! GTK4 Layer-Shell drawer UI for `tender`: Overview, Resets, Ledger and a detail view per
 //! credit service.
 
-use crate::anim::{Motion, Spring};
 use crate::credits_ui::{self, DetailActions, OnKey};
-use crate::linux::find_monitor;
-use crate::stage::Stage;
 use async_channel::Sender;
 use bar_anchor::Anchor;
-use bar_anchor::outside::Outside;
+use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
 use chrono::{Local, Utc};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -59,15 +55,10 @@ impl Tab {
     }
 }
 
-pub struct Drawer {
-    pub window: gtk::ApplicationWindow,
-    /// Closes the drawer on an outside press, which still lands. Only a
-    /// layer surface has one.
-    outside: Option<Rc<Outside>>,
+/// The drawer's contents and what it does; [`Drawer`] is the window they open in.
+pub struct Board {
+    d: Rc<Drawer>,
     tx: Sender<Msg>,
-    stage: Stage,
-    spring: Spring,
-    visible: Cell<bool>,
     paths: Paths,
     cfg: RefCell<Config>,
     /// What is on screen, so a refresh that changes nothing leaves the widgets alone.
@@ -141,23 +132,11 @@ fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>) {
     });
 }
 
-impl Drawer {
-    pub fn new(app: &gtk::Application, tx: Sender<Msg>, layer: bool) -> Rc<Self> {
+impl Board {
+    /// `shot` builds a plain window for a screenshot, outside the one-drawer group.
+    pub fn new(app: &gtk::Application, tx: Sender<Msg>, shot: bool) -> Rc<Self> {
         let paths = Paths::from_env();
         let cfg = Config::load(&paths.config_file()).unwrap_or_default();
-        let window = gtk::ApplicationWindow::new(app);
-        window.add_css_class("tender");
-        window.set_decorated(false);
-        window.set_title(Some("Tender"));
-        if layer {
-            window.init_layer_shell();
-            window.set_layer(Layer::Overlay);
-            window.set_namespace(Some("tender"));
-            for e in [LsEdge::Top, LsEdge::Bottom, LsEdge::Left, LsEdge::Right] {
-                window.set_anchor(e, true);
-            }
-            window.set_exclusive_zone(0);
-        }
 
         let lamp = label(SPARK, &["lamp"]);
         lamp.set_valign(gtk::Align::Center);
@@ -218,19 +197,26 @@ impl Drawer {
         panel.append(&scroll);
         panel.append(&foot);
 
-        let width = cfg.bar.drawer_width.max(368) as f64;
-        let spring = Spring::new(&panel, Motion::PANEL);
-        let stage = Stage::new(&spring, width, DRAWER_MAX_HEIGHT, DRAWER_GAP);
-        window.set_child(Some(&stage));
+        let width = cfg.bar.drawer_width.max(368);
+        let defaults = Options::new("tender", "Tender");
+        let d = Drawer::new(
+            app,
+            &panel,
+            Options {
+                layer: defaults.layer && !shot,
+                plain_size: (width + 48, 1000),
+                join_drawers: !shot,
+                width: f64::from(width),
+                max_height: DRAWER_MAX_HEIGHT,
+                gap: DRAWER_GAP,
+                ..defaults
+            },
+        );
+        d.window().add_css_class("tender");
 
-        let outside = layer.then(|| Outside::new(&window, "tender"));
-        let d = Rc::new(Self {
-            window,
-            outside,
+        let board = Rc::new(Self {
+            d,
             tx,
-            stage,
-            spring,
-            visible: Cell::new(false),
             paths,
             cfg: RefCell::new(cfg),
             shown: RefCell::new(None),
@@ -247,37 +233,13 @@ impl Drawer {
             actions,
             lock_button,
             notice_timer: RefCell::new(None),
-            shooting: Cell::new(false),
+            shooting: Cell::new(shot),
         });
-        d.connect();
-        d
+        board.connect();
+        board
     }
 
     fn connect(self: &Rc<Self>) {
-        let w = Rc::downgrade(self);
-        self.stage.connect_outside(move || {
-            if let Some(d) = w.upgrade() {
-                d.hide();
-            }
-        });
-        if let Some(outside) = &self.outside {
-            let w = Rc::downgrade(self);
-            outside.connect(move || {
-                if let Some(d) = w.upgrade() {
-                    d.hide();
-                }
-            });
-        }
-        let w = Rc::downgrade(self);
-        self.stage.connect_placed(move |(x, y)| {
-            if let Some(d) = w.upgrade() {
-                d.spring.set_origin(x, y);
-                if let Some(o) = &d.outside {
-                    o.placed(d.stage.rect());
-                }
-            }
-        });
-
         for (tab, b) in &self.tabs {
             let w = Rc::downgrade(self);
             let tab = *tab;
@@ -308,7 +270,7 @@ impl Drawer {
             };
             d.on_key(key)
         });
-        self.window.add_controller(keys);
+        self.d.window().add_controller(keys);
     }
 
     fn add_action(self: &Rc<Self>, button: &gtk::Button, act: fn(&Rc<Self>)) {
@@ -325,7 +287,7 @@ impl Drawer {
 
     fn on_key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
         match key {
-            gdk::Key::Escape => self.hide(),
+            gdk::Key::Escape => self.hide(Close::Escape),
             gdk::Key::_1 => self.set_tab(Tab::Overview),
             gdk::Key::_2 => self.set_tab(Tab::Resets),
             gdk::Key::_3 => self.set_tab(Tab::Ledger),
@@ -355,33 +317,32 @@ impl Drawer {
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
-            Msg::OtherDrawerOpened => self.hide(),
+            Msg::OtherDrawerOpened => self.hide(Close::OtherDrawer),
+            // The drawer has one view, so a toggle asks for the view it shows.
             Msg::Control { cmd, anchor } => match cmd.as_str() {
-                "toggle" => {
-                    if self.visible.get() {
-                        self.hide();
-                    } else if !self.swallow_toggle() {
-                        self.open(anchor);
-                    }
-                }
+                "toggle" => match self.d.toggle(true) {
+                    ToggleAction::Hide => self.hide(Close::Asked),
+                    ToggleAction::Open | ToggleAction::Switch => self.open(anchor),
+                    ToggleAction::Ignore => {}
+                },
                 "show" => self.open(anchor),
-                "hide" => self.hide(),
+                "hide" => self.hide(Close::Asked),
                 _ => self.open(anchor),
             },
             Msg::Refresh => {
-                if self.visible.get() {
+                if self.d.is_open() {
                     self.render();
                 }
             }
             Msg::Tick => {
-                if self.visible.get() && !self.shooting.get() {
+                if self.d.is_open() && !self.shooting.get() {
                     self.render();
                 }
             }
             Msg::Restyle => {
                 let cfg = Config::load(&self.paths.config_file()).unwrap_or_default();
                 crate::theme::apply(&cfg, &self.paths);
-                if self.visible.get() {
+                if self.d.is_open() {
                     self.reload();
                 }
             }
@@ -412,46 +373,11 @@ impl Drawer {
     }
 
     fn open(self: &Rc<Self>, anchor: Option<Anchor>) {
-        if let Some(o) = &self.outside {
-            o.opened();
-        }
-        if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone())
-            && let Some(m) = find_monitor(&name)
-        {
-            self.window.set_monitor(Some(&m));
-        }
-        self.stage.set_anchor(anchor);
-        let was_visible = self.visible.replace(true);
-        self.render();
-        self.window.set_visible(true);
-        self.window.present();
-        if !was_visible && !self.shooting.get() {
-            bar_anchor::drawers::opened("tender");
-            self.spring.play_in(0);
-        }
+        self.d.open(anchor, |_| self.render());
     }
 
-    /// Whether a toggle is the rest of the click on the bar icon that closed
-    /// the drawer.
-    fn swallow_toggle(&self) -> bool {
-        self.outside.as_ref().is_some_and(|o| o.swallow_toggle())
-    }
-
-    fn hide(self: &Rc<Self>) {
-        if !self.visible.replace(false) {
-            return;
-        }
-        if let Some(o) = &self.outside {
-            o.closing();
-        }
-        let w = Rc::downgrade(self);
-        self.spring.play_out(move || {
-            if let Some(d) = w.upgrade()
-                && !d.visible.get()
-            {
-                d.window.set_visible(false);
-            }
-        });
+    fn hide(&self, why: Close) {
+        self.d.close(why);
     }
 
     fn set_tab(self: &Rc<Self>, tab: Tab) {
@@ -1030,46 +956,11 @@ impl Drawer {
         detail: Option<String>,
         app: gtk::Application,
     ) {
-        self.shooting.set(true);
         self.tab.set(tab);
         self.detail.replace(detail);
-        let width = self.cfg.borrow().bar.drawer_width.max(368) + 48;
-        self.window.set_default_size(width, 1000);
         self.open(None);
-        let d = self.clone();
-        glib::timeout_add_local_once(Duration::from_millis(800), move || {
-            d.spring.settle();
-            let tries = Rc::new(Cell::new(0));
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                let widget: gtk::Widget = d.spring.clone().upcast();
-                let (wd, ht) = (widget.width(), widget.height());
-                tries.set(tries.get() + 1);
-                if wd > 0 && ht > 0 {
-                    let paintable = gtk::WidgetPaintable::new(Some(&widget));
-                    let snapshot = gtk::Snapshot::new();
-                    paintable.snapshot(&snapshot, wd as f64, ht as f64);
-                    if let (Some(node), Some(renderer)) = (
-                        snapshot.to_node(),
-                        widget.native().and_then(|n| n.renderer()),
-                    ) {
-                        let tex = renderer.render_texture(&node, None);
-                        match tex.save_to_png(&out) {
-                            Ok(()) => println!("{out} {wd}x{ht}"),
-                            Err(e) => eprintln!("tender-board: {e}"),
-                        }
-                        app.quit();
-                        return glib::ControlFlow::Break;
-                    }
-                }
-                if tries.get() < 50 {
-                    glib::ControlFlow::Continue
-                } else {
-                    eprintln!("tender-board: nothing to draw ({wd}x{ht})");
-                    app.quit();
-                    glib::ControlFlow::Break
-                }
-            });
-        });
+        self.d
+            .shoot(PathBuf::from(out), Duration::from_millis(800), app);
     }
 }
 

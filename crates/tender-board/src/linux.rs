@@ -1,6 +1,6 @@
 //! Linux event loop, IPC socket, compositor drawer coordination, and config/state file watches.
 
-use crate::drawer::{Drawer, Msg, Tab};
+use crate::drawer::{Board, Msg, Tab};
 use anyhow::Context;
 use async_channel::Sender;
 use bar_anchor::{Anchor, drawers};
@@ -168,20 +168,6 @@ fn start_watches(paths: &Paths, tx: Sender<Msg>) {
     });
 }
 
-pub fn find_monitor(connector: &str) -> Option<gtk::gdk::Monitor> {
-    let display = gtk::gdk::Display::default()?;
-    let list = display.monitors();
-    for i in 0..list.n_items() {
-        if let Some(obj) = list.item(i)
-            && let Ok(mon) = obj.downcast::<gtk::gdk::Monitor>()
-            && mon.connector().as_deref() == Some(connector)
-        {
-            return Some(mon);
-        }
-    }
-    None
-}
-
 pub fn run() -> i32 {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -218,7 +204,7 @@ pub fn run() -> i32 {
         let cfg = Config::load(&paths.config_file()).unwrap_or_default();
         crate::theme::apply(&cfg, &paths);
 
-        let drawer = Drawer::new(app, tx.clone(), !is_shot);
+        let drawer = Board::new(app, tx.clone(), is_shot);
         if let Some(out) = &shot_out {
             let (tab, detail) = match shot_tab.as_deref() {
                 Some("ledger") | Some("log") => (Tab::Ledger, None),

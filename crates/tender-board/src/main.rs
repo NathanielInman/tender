@@ -1,15 +1,11 @@
 //! `tender-board`: optional Wayland GTK4 layer-shell drawer for `tender`.
 
 #[cfg(target_os = "linux")]
-mod anim;
-#[cfg(target_os = "linux")]
 mod credits_ui;
 #[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-mod stage;
 #[cfg(target_os = "linux")]
 mod theme;
 

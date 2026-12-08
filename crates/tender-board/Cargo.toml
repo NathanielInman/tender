@@ -19,7 +19,6 @@ async-channel.workspace = true
 bar-anchor = { workspace = true, features = ["gtk"] }
 chrono.workspace = true
 gtk.workspace = true
-gtk4-layer-shell.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tender-core = { path = "../tender-core" }
