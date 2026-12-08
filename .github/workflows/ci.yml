@@ -40,7 +40,7 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Libraries
-        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.0
+        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.1
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
